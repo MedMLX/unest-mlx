@@ -1,5 +1,43 @@
 # Performance
 
+## 3D inference and stitching on HCC_063
+
+On an M1 Max, median inference and stitching fell from **80.78 to 74.04 s**
+(8.3%) on the larger kidney-segmentation fixture. Peak MLX allocation fell
+from 6.72 to 6.24 GiB. Each written mask matched the baseline byte for byte.
+
+| HCC-TACE-Seg HCC_063 | Baseline | Overlapped inference |
+| --- | ---: | ---: |
+| Window inference and stitching (s) | 80.78 | 74.04 |
+| Full runner call (s) | 85.51 | 78.75 |
+| Peak MLX allocation (GiB) | 6.72 | 6.24 |
+| Peak process footprint (GiB) | 13.87 | 12.31 |
+
+The 512×512×99 scan resampled to 440×440×246, producing 405 windows of 96³
+voxels at 50% overlap. In a separate baseline profile, the 102 network calls
+accounted for 71.02 of 74.74 s, including synchronization and finite-value
+checks. The sliding-window routine spent 3.36 s in its own body. The four
+stitched FP32 channels occupied 726.7 MiB and the count map occupied 181.7 MiB.
+
+The GPU now starts the next batch while the host accumulates the previous
+batch in the original window order. Each batch also computes a single
+finite-value flag for all logits, including padded voxels. The decoder
+concatenates skip features in the convolution's channel-last layout and
+reuses centered values in instance normalization. Both variants used the
+default MLX cache policy.
+
+The table gives medians of six alternating fresh-process pairs on an M1 Max
+(64 GB), macOS 27.2.1, Python 3.13.5, MLX 0.32.5 and NumPy 2.5.4. Each ran
+baseline `a73dc0e` or the changed predictor with checkpoint `6dd7d53` and
+batches of four. The full call includes checkpoint loading and NIfTI writing.
+Process footprint comes from macOS `time -l`. The 96.9% paired time ratios
+were 0.875–0.948 for inference and stitching and 0.882–0.951 for the full call.
+All 190,502,400 stitched logits matched bit for bit in a separate HCC_063
+comparison. On a second CT, HCC_004, all 80,281,600 stitched logits and the
+compressed mask also matched on an M5 Max using checkpoint `dea2e46` for both runs.
+
+## Separable resampling
+
 For axis-aligned grids in the fused affine path, the CPU resampler uses
 one-dimensional coordinates. It preserves the eight interpolation corners,
 the order of the float64 weight products and corner sums, and the float32
@@ -37,7 +75,7 @@ The oblique copy preserves the HCC_004 voxels and adds a centered shear of
 three inputs, every float32 logit bit before softmax and every byte of the
 written `mask.nii.gz` matched the baseline. [TCIA HCC-TACE-Seg collection](https://www.cancerimagingarchive.net/collection/hcc-tace-seg/)
 
-## Candidates not adopted
+## Earlier single-change trials
 
 Two further changes were measured in the same runs and left out. Both kept
 every pre-softmax logit bit and every byte of the written mask.

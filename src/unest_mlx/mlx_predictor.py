@@ -53,18 +53,6 @@ class UNesTPredictor:
         self.mx = mx
         self.sw_batch_size = sw_batch_size
 
-    def _forward_window(self, values: array) -> array:
-        """Run the network on one window batch and reject non-finite logits."""
-
-        self.mx.synchronize()
-        result = self.network(values)
-        # Evaluate eagerly so a non-finite window fails here, before it is stitched in.
-        self.mx.eval(result)
-        self.mx.synchronize()
-        if not np.isfinite(cast(FloatArray, np.asarray(result))).all():
-            raise RuntimeError(f"{self.network_label} produced non-finite logits")
-        return result
-
     def forward(self, values: HostArray | array) -> FloatArray:
         """Return source-bundle sliding-window logits on the preprocessed grid.
 
@@ -87,13 +75,30 @@ class UNesTPredictor:
             raise InvalidInputError(f"{self.network_label} input must be finite float32")
         from medmlx_core.sliding_window import sliding_window_inference
 
-        return sliding_window_inference(
+        valid: array | None = None
+
+        def predict(batch: array) -> array:
+            nonlocal valid
+            # The stitcher has materialized the preceding batch before this call.
+            # Check its scalar flag, including any logits outside the output crop.
+            if valid is not None and not valid.item():
+                raise RuntimeError(f"{self.network_label} produced non-finite logits")
+            result = self.network(batch)
+            valid = self.mx.all(self.mx.isfinite(result))
+            self.mx.async_eval(result, valid)
+            return result
+
+        output = sliding_window_inference(
             cast(FloatArray, host),
             roi_size=(96, 96, 96),
             sw_batch_size=self.sw_batch_size,
-            predictor=self._forward_window,
+            predictor=predict,
             overlap=0.5,
+            overlap_prediction=True,
         )
+        if valid is not None and not valid.item():
+            raise RuntimeError(f"{self.network_label} produced non-finite logits")
+        return output
 
     def __call__(self, values: HostArray | array) -> FloatArray:
         """Alias for ``forward``."""

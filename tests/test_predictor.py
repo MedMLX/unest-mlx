@@ -24,6 +24,15 @@ if TYPE_CHECKING:
     from mlx.core import Dtype, array
 
 
+def test_nonfinite_logits_in_padded_window_fail(mx: MlxRuntime) -> None:
+    """A bad logit outside the output crop must also fail the final batch."""
+    def predict(values: array) -> array:
+        return mx.where(values == 0, mx.array(float("nan")), values)
+
+    with pytest.raises(RuntimeError, match="non-finite logits"):
+        UNesTPredictor(predict, mx=mx)(np.ones((1, 1, 8, 8, 8), dtype=np.float32))
+
+
 @pytest.mark.parametrize("batch_size", [4, 1], ids=["bundle-config", "single-window"])
 @pytest.mark.mlx
 def test_stand_in_matches_upstream_predictor_path_bitwise(

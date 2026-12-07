@@ -18,6 +18,7 @@ from medmlx_core.typing import MlxRuntime, NeuralRuntime
 if TYPE_CHECKING:
     from mlx.core import array
 
+from medmlx_core.layout import to_ncdhw, to_ndhwc
 from medmlx_core.ops import conv3d_ncdhw
 from medmlx_core.upsample import deconv2x_ncdhw
 
@@ -77,8 +78,9 @@ class UNesT:
         # released checkpoint has no instance-norm parameters.
         """Normalize each sample and channel over its spatial dimensions."""
         mean = self.mx.mean(x, axis=(2, 3, 4), keepdims=True)
-        variance = self.mx.var(x, axis=(2, 3, 4), keepdims=True)
-        return (x - mean) * self.mx.rsqrt(variance + 1e-5)
+        centered = x - mean
+        variance = self.mx.mean(self.mx.square(centered), axis=(2, 3, 4), keepdims=True)
+        return centered * self.mx.rsqrt(variance + 1e-5)
 
     def _residual(self, x: array, prefix: str) -> array:
         """Conv-norm-leaky ReLU, conv-norm, add the skip, then leaky ReLU (slope 0.01).
@@ -203,8 +205,14 @@ class UNesT:
         # Decoder stages 5..1 each upsample 2x and concatenate the skip, coarsest first.
         for stage, skip in zip(range(5, 0, -1), reversed(encoders), strict=True):
             hidden = self._transpose(hidden, f"decoder{stage}.transp_conv.conv")
+            # Join in the native convolution layout so the next 3D convolution
+            # can consume the joined buffer directly.
+            joined = self.mx.concatenate(
+                [to_ndhwc(hidden, self.mx), to_ndhwc(skip, self.mx)], axis=-1
+            )
             hidden = self._residual(
-                self.mx.concatenate([hidden, skip], axis=1),
+                to_ncdhw(joined, self.mx),
                 f"decoder{stage}.conv_block",
             )
+            del joined
         return self._conv(hidden, "out.conv.conv", padding=0)
