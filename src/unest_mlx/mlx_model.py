@@ -11,16 +11,29 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
+from medmlx_core import request_tf32, require_tf32
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.typing import MlxRuntime, NeuralRuntime
 
 if TYPE_CHECKING:
     from mlx.core import array
 
 from medmlx_core.layout import to_ncdhw, to_ndhwc
+from medmlx_core.nax_conv import (
+    PackedWeightCache,
+    nax_available,
+    nax_conv3d,
+    nax_conv3d_beneficial,
+)
 from medmlx_core.ops import conv3d_ncdhw
+from medmlx_core.small_channel_conv import small_channel_conv3d
 from medmlx_core.upsample import deconv2x_ncdhw
+
+type Precision = Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"]
+
+PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
 
 
 class UNesT:
@@ -40,34 +53,113 @@ class UNesT:
             (out, in). Keys are looked up when the network runs, so a missing
             parameter raises ``KeyError`` at call time, not here.
         mx: MLX runtime from ``medmlx_core.runtime.import_mlx()``.
+        precision: ``"source-fp32"`` (default, exact source-parity FP32 + 1-channel
+            direct Metal stem), ``"fast-fp32"`` (FP32 + exact split-FP16 M5 NAX
+            convolutions), ``"tf32"`` (M5 TF32 matmuls + NAX convolutions), or
+            ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions and transformer matmuls with
+            FP32 normalization, softmax, deconv, and output logits).
     """
 
-    def __init__(self, weights: Mapping[str, array], *, mx: MlxRuntime) -> None:
-        """Initialize the native UNesT graph with admitted weights."""
+    def __init__(
+        self,
+        weights: Mapping[str, array],
+        *,
+        mx: MlxRuntime,
+        precision: Precision = "source-fp32",
+    ) -> None:
+        """Initialize the native UNesT graph with admitted weights and precision."""
+        if precision not in PRECISIONS:
+            raise InvalidInputError(f"Unsupported UNesT precision: {precision}")
+        if precision == "tf32":
+            request_tf32(True)
+            require_tf32()
         self.weights = weights
         self.mx = mx
+        self.precision = precision
         self.nn = cast(NeuralRuntime, import_module("mlx.nn"))
         self.pool = self.nn.MaxPool3d(kernel_size=3, stride=2, padding=1)
-
-    def _conv(self, x: array, prefix: str, *, padding: int, stride: int = 1) -> array:
-        """Apply a named NCDHW convolution with optional bias."""
-        return conv3d_ncdhw(
-            x,
-            self.weights[f"{prefix}.weight"],
-            self.weights.get(f"{prefix}.bias"),
-            padding=padding,
-            stride=stride,
-            mx=self.mx,
+        self._nax_cache = PackedWeightCache()
+        self._fp16_weights: dict[str, array] = {}
+        self._zero_biases: dict[tuple[int, object], array] = {}
+        self._compiled_instance_norm = (
+            mx.compile(self._instance_norm_impl) if precision != "source-fp32" else None
         )
 
+    def _instance_norm_impl(self, x: array) -> array:
+        mean = self.mx.mean(x, axis=(2, 3, 4), keepdims=True)
+        centered = x - mean
+        variance = self.mx.mean(self.mx.square(centered), axis=(2, 3, 4), keepdims=True)
+        return centered * self.mx.rsqrt(variance + 1e-5)
+
+    def _weight_for(self, key: str, dtype: object) -> array:
+        weight = self.weights[key]
+        if dtype == self.mx.float16:
+            cached = self._fp16_weights.get(key)
+            if cached is None:
+                cached = weight.astype(self.mx.float16)
+                self._fp16_weights[key] = cached
+            return cached
+        return weight
+
+    def _bias_for(self, prefix: str, out_channels: int, dtype: object) -> array:
+        bias_key = f"{prefix}.bias"
+        if bias_key in self.weights:
+            return self._weight_for(bias_key, dtype)
+        cache_key = (out_channels, dtype)
+        cached = self._zero_biases.get(cache_key)
+        if cached is None:
+            mx_dtype = self.mx.float16 if dtype == self.mx.float16 else self.mx.float32
+            cached = self.mx.zeros((out_channels,), dtype=mx_dtype)
+            self._zero_biases[cache_key] = cached
+        return cached
+
+    def _conv(self, x: array, prefix: str, *, padding: int, stride: int = 1) -> array:
+        """Apply a named NCDHW convolution using specialized Metal kernels when beneficial."""
+        mx = self.mx
+        weight = self.weights[f"{prefix}.weight"]
+        if (
+            weight.ndim == 5
+            and padding == 1
+            and stride == 1
+            and tuple(int(s) for s in weight.shape[2:]) == (3, 3, 3)
+        ):
+            in_channels = int(weight.shape[1])
+            out_channels = int(weight.shape[0])
+            if x.dtype == mx.float32 and in_channels == 1:
+                return small_channel_conv3d(
+                    x, weight, self.weights.get(f"{prefix}.bias"), layout="ncdhw", mx=mx
+                )
+            spatial = (int(x.shape[2]), int(x.shape[3]), int(x.shape[4]))
+            dtype_bits = 16 if x.dtype == mx.float16 else 32
+            if (
+                self.precision != "source-fp32"
+                and nax_available(mx)
+                and nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits)
+            ):
+                w_in = self._weight_for(f"{prefix}.weight", x.dtype)
+                packed = self._nax_cache.get(w_in, layout="ncdhw", mx=mx)
+                bias = self._bias_for(prefix, out_channels, x.dtype)
+                return nax_conv3d(x, packed, bias, layout="ncdhw", mx=mx)
+
+        w_in = self._weight_for(f"{prefix}.weight", x.dtype)
+        bias_key = f"{prefix}.bias"
+        bias = self._weight_for(bias_key, x.dtype) if bias_key in self.weights else None
+        return conv3d_ncdhw(x, w_in, bias, padding=padding, stride=stride, mx=mx)
+
     def _linear(self, x: array, prefix: str) -> array:
-        """Apply a named linear layer and bias."""
+        """Apply a named linear layer and bias, matching ``x``'s dtype."""
+        if x.dtype == self.mx.float16:
+            return (
+                x @ self._weight_for(f"{prefix}.weight", self.mx.float16).T
+                + self._weight_for(f"{prefix}.bias", self.mx.float16)
+            )
         return x @ self.weights[f"{prefix}.weight"].T + self.weights[f"{prefix}.bias"]
 
     def _layer_norm(self, x: array, prefix: str) -> array:
-        """Apply a named layer normalization on the last axis."""
+        """Apply a named layer normalization on the last axis in float32."""
+        x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
         return self.mx.fast.layer_norm(
-            x,
+            x_fp32,
             self.weights[f"{prefix}.weight"],
             self.weights[f"{prefix}.bias"],
             1e-6,
@@ -76,11 +168,11 @@ class UNesT:
     def _instance_norm(self, x: array) -> array:
         # Over (D, H, W) per sample and channel, with no learned scale or shift: the
         # released checkpoint has no instance-norm parameters.
-        """Normalize each sample and channel over its spatial dimensions."""
-        mean = self.mx.mean(x, axis=(2, 3, 4), keepdims=True)
-        centered = x - mean
-        variance = self.mx.mean(self.mx.square(centered), axis=(2, 3, 4), keepdims=True)
-        return centered * self.mx.rsqrt(variance + 1e-5)
+        """Normalize each sample and channel over its spatial dimensions in float32."""
+        x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
+        if self._compiled_instance_norm is not None:
+            return self._compiled_instance_norm(x_fp32)
+        return self._instance_norm_impl(x_fp32)
 
     def _residual(self, x: array, prefix: str) -> array:
         """Conv-norm-leaky ReLU, conv-norm, add the skip, then leaky ReLU (slope 0.01).
@@ -89,11 +181,15 @@ class UNesT:
         channel count, in which case the checkpoint carries ``conv3`` and the skip is a
         1x1x1 conv followed by instance norm.
         """
-        y = self._instance_norm(self._conv(x, f"{prefix}.conv1.conv", padding=1))
+        is_fp16 = self.precision == "fast-fp16"
+        c1_in = x if (not is_fp16 or int(x.shape[1]) == 1) else x.astype(self.mx.float16)
+        y = self._instance_norm(self._conv(c1_in, f"{prefix}.conv1.conv", padding=1))
         y = self.nn.leaky_relu(y, negative_slope=0.01)
-        y = self._instance_norm(self._conv(y, f"{prefix}.conv2.conv", padding=1))
+        c2_in = y.astype(self.mx.float16) if is_fp16 else y
+        y = self._instance_norm(self._conv(c2_in, f"{prefix}.conv2.conv", padding=1))
         if f"{prefix}.conv3.conv.weight" in self.weights:
-            x = self._instance_norm(self._conv(x, f"{prefix}.conv3.conv", padding=0))
+            c3_in = x if (not is_fp16 or int(x.shape[1]) == 1) else x.astype(self.mx.float16)
+            x = self._instance_norm(self._conv(c3_in, f"{prefix}.conv3.conv", padding=0))
         return self.nn.leaky_relu(y + x, negative_slope=0.01)
 
     def _transpose(self, x: array, prefix: str) -> array:
@@ -119,10 +215,12 @@ class UNesT:
             96-cubed windows ``E`` is 24, 12, 6 and ``C`` is 128, 256, 512.
         """
         prefix = f"nestViT.levels.{level}"
+        is_fp16 = self.precision == "fast-fp16"
         if level:
             # LayerNorm normalizes the last axis and MLX pooling expects channels-last
             # input, so this stretch runs in NDHWC.
-            x = self._conv(x, f"{prefix}.pool.conv", padding=1)
+            pool_in = x.astype(self.mx.float16) if is_fp16 else x
+            x = self._conv(pool_in, f"{prefix}.pool.conv", padding=1)
             x = self._layer_norm(self.mx.transpose(x, (0, 2, 3, 4, 1)), f"{prefix}.pool.norm")
             x = self.mx.transpose(self.pool(x), (0, 4, 1, 2, 3))
         batch, channels, edge, _, _ = x.shape
@@ -135,36 +233,64 @@ class UNesT:
             self.mx.transpose(x, (0, 1, 3, 5, 2, 4, 6, 7)), (batch, blocks, 216, channels)
         )
         x = x + self.weights[f"{prefix}.pos_embed"]
+        if is_fp16:
+            x = x.astype(self.mx.float16)
         heads = 4 * 2**level
+        scale = (channels // heads) ** -0.5
         for layer in range((2, 2, 8)[level]):
             block = f"{prefix}.transformer_encoder.{layer}"
             y = self._layer_norm(x, f"{block}.norm1")
+            if is_fp16:
+                y = y.astype(self.mx.float16)
             qkv = self._linear(y, f"{block}.attn.qkv")
             qkv = self.mx.reshape(qkv, (batch, blocks, 216, 3, heads, channels // heads))
-            qkv = self.mx.transpose(qkv, (3, 0, 4, 1, 2, 5))
-            q, k, v = qkv[0], qkv[1], qkv[2]
-            # Keep the source matmul/scale/softmax arithmetic while evaluating
-            # at most eight independent blocks' score matrices at a time.
-            parts: list[array] = []
-            for start in range(0, blocks, 8):
-                stop = min(start + 8, blocks)
-                attention = self.mx.softmax(
-                    (q[:, :, start:stop] @ k[:, :, start:stop].swapaxes(-2, -1))
-                    * (channels // heads) ** -0.5, axis=-1,
+            if is_fp16:
+                qkv = self.mx.transpose(qkv, (3, 0, 1, 4, 2, 5))
+                head_dim = channels // heads
+                q = self.mx.reshape(qkv[0], (batch * blocks, heads, 216, head_dim))
+                k = self.mx.reshape(qkv[1], (batch * blocks, heads, 216, head_dim))
+                v = self.mx.reshape(qkv[2], (batch * blocks, heads, 216, head_dim))
+                attended = self.mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+                # The released graph merges heads with the head index varying fastest
+                # (head_dim, heads), not the usual (heads, head_dim); trained weights depend
+                # on it.
+                y = self.mx.reshape(
+                    self.mx.transpose(attended, (0, 2, 3, 1)), (batch, blocks, 216, channels)
                 )
-                part = attention @ v[:, :, start:stop]
-                self.mx.eval(part)
-                parts.append(part)
-            attended = self.mx.concatenate(parts, axis=2) if len(parts) > 1 else parts[0]
-            # The released graph merges heads with the head index varying fastest
-            # (head_dim, heads), not the usual (heads, head_dim); trained weights depend
-            # on it.
-            y = self.mx.reshape(
-                self.mx.transpose(attended, (0, 2, 3, 4, 1)), (batch, blocks, 216, channels),
-            )
+            else:
+                qkv = self.mx.transpose(qkv, (3, 0, 4, 1, 2, 5))
+                q, k, v = qkv[0], qkv[1], qkv[2]
+                # Keep the source matmul/scale/softmax arithmetic while evaluating
+                # at most eight independent blocks' score matrices at a time.
+                parts: list[array] = []
+                for start in range(0, blocks, 8):
+                    stop = min(start + 8, blocks)
+                    score = (
+                        q[:, :, start:stop] @ k[:, :, start:stop].swapaxes(-2, -1)
+                    ) * scale
+                    attention = self.mx.softmax(score, axis=-1)
+                    part = attention @ v[:, :, start:stop]
+                    self.mx.eval(part)
+                    parts.append(part)
+                attended = self.mx.concatenate(parts, axis=2) if len(parts) > 1 else parts[0]
+                # The released graph merges heads with the head index varying fastest
+                # (head_dim, heads), not the usual (heads, head_dim); trained weights depend
+                # on it.
+                y = self.mx.reshape(
+                    self.mx.transpose(attended, (0, 2, 3, 4, 1)), (batch, blocks, 216, channels),
+                )
             x = x + self._linear(y, f"{block}.attn.proj")
-            y = self._linear(self._layer_norm(x, f"{block}.norm2"), f"{block}.mlp.fc1")
-            x = x + self._linear(self.nn.gelu(y), f"{block}.mlp.fc2")
+            norm2 = self._layer_norm(x, f"{block}.norm2")
+            if is_fp16:
+                norm2 = norm2.astype(self.mx.float16)
+            y = self._linear(norm2, f"{block}.mlp.fc1")
+            if is_fp16:
+                y = self.nn.gelu(y.astype(self.mx.float32)).astype(self.mx.float16)
+            else:
+                y = self.nn.gelu(y)
+            x = x + self._linear(y, f"{block}.mlp.fc2")
+        if is_fp16:
+            x = x.astype(self.mx.float32)
         x = self.mx.reshape(x, (batch, grid, grid, grid, 6, 6, 6, channels))
         return self.mx.reshape(
             self.mx.transpose(x, (0, 7, 1, 4, 2, 5, 3, 6)), (batch, channels, edge, edge, edge)
@@ -181,9 +307,12 @@ class UNesT:
             hidden = self.transformer_level(hidden, level)
             skips.append(hidden)
         hidden = self._layer_norm(self.mx.transpose(hidden, (0, 2, 3, 4, 1)), "nestViT.norm")
-        hidden = self._conv(
-            self.mx.transpose(hidden, (0, 4, 1, 2, 3)), "encoder10.conv", padding=1, stride=2
-        )
+        enc10_in = self.mx.transpose(hidden, (0, 4, 1, 2, 3))
+        if self.precision == "fast-fp16":
+            enc10_in = enc10_in.astype(self.mx.float16)
+        hidden = self._conv(enc10_in, "encoder10.conv", padding=1, stride=2)
+        if hidden.dtype != self.mx.float32:
+            hidden = hidden.astype(self.mx.float32)
         # PReLU with the single shared slope stored in encoder10.adn.A.weight.
         hidden = self.mx.where(hidden >= 0, hidden, hidden * self.weights["encoder10.adn.A.weight"])
         hidden = self._instance_norm(hidden)
@@ -203,16 +332,21 @@ class UNesT:
             skips[3],
         ]
         # Decoder stages 5..1 each upsample 2x and concatenate the skip, coarsest first.
+        use_nax = self.precision != "source-fp32" and nax_available(self.mx)
         for stage, skip in zip(range(5, 0, -1), reversed(encoders), strict=True):
             hidden = self._transpose(hidden, f"decoder{stage}.transp_conv.conv")
-            # Join in the native convolution layout so the next 3D convolution
-            # can consume the joined buffer directly.
-            joined = self.mx.concatenate(
-                [to_ndhwc(hidden, self.mx), to_ndhwc(skip, self.mx)], axis=-1
-            )
-            hidden = self._residual(
-                to_ncdhw(joined, self.mx),
-                f"decoder{stage}.conv_block",
-            )
+            if use_nax:
+                # NAX consumes NCDHW directly, so skip the NDHWC round-trip.
+                joined = self.mx.concatenate([hidden, skip], axis=1)
+            else:
+                # Join in the native convolution layout so the next 3D convolution
+                # can consume the joined buffer directly.
+                joined = to_ncdhw(
+                    self.mx.concatenate(
+                        [to_ndhwc(hidden, self.mx), to_ndhwc(skip, self.mx)], axis=-1
+                    ),
+                    self.mx,
+                )
+            hidden = self._residual(joined, f"decoder{stage}.conv_block")
             del joined
         return self._conv(hidden, "out.conv.conv", padding=0)

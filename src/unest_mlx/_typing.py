@@ -84,6 +84,7 @@ class RunDetails(TypedDict):
     input_orientation: str
     network_shape: list[int]
     sliding_window: SlidingWindowDetails
+    precision: str
     mlx_device: str
     duration_seconds: float
 

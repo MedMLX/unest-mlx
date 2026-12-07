@@ -15,9 +15,10 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
+from medmlx_core import request_tf32
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import output_targets, publish
 from medmlx_core.outputs import artifact
@@ -30,6 +31,7 @@ from medmlx_core.weights import load_tensors, weights_file, weights_revision
 from unest_mlx._typing import Label, NativeNetwork, RunResult
 
 OUTPUT_NAME = "mask.nii.gz"
+_PRECISIONS = ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
 # The bundle's configs/metadata.json network_data_format.outputs.pred.channel_def.
 LABELS: tuple[Label, ...] = (
     {"value": 0, "name": "background"},
@@ -63,6 +65,7 @@ def run(
     output_dir: str | os.PathLike[str],
     overwrite: bool = False,
     sw_batch_size: int = SW_BATCH_SIZE,
+    precision: Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"] = "source-fp32",
 ) -> RunResult:
     """Segment kidney cortex, medulla, and pelvicalyceal system in one CT volume.
 
@@ -83,6 +86,11 @@ def run(
             input aliases are refused.
         sw_batch_size: Positive number of windows evaluated together; defaults to
             the source batch of four. Smaller batches reduce activation residency.
+        precision: Numerical precision mode: ``"source-fp32"`` (default, exact
+            source-parity FP32), ``"fast-fp32"`` (FP32 + exact split-FP16 NAX),
+            ``"tf32"`` (M5 TF32 matmuls + NAX), or ``"fast-fp16"`` (FP16 NAX
+            convolutions and transformer matmuls with FP32 normalization, softmax,
+            deconv, and output logits).
 
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
@@ -95,9 +103,9 @@ def run(
     Raises:
         InvalidInputError: The image is missing, not a finite 3D NIfTI with a valid
             affine and float32-range voxels (``medmlx_core.volumes.read_volume``), has an
-            unknown spatial unit, ``overwrite`` is not a bool,
-            ``output_dir`` is not a directory, or the mask exists and ``overwrite`` is
-            false.
+            unknown spatial unit, ``overwrite`` is not a bool, ``precision`` is invalid
+            (or ``tf32`` cannot be activated), ``output_dir`` is not a directory, or
+            the mask exists and ``overwrite`` is false.
         AssetNotReadyError: ``weights_path`` is not a folder, or its
             ``unest.safetensors`` is missing, unreadable or does not match the released
             tensor inventory.
@@ -111,6 +119,8 @@ def run(
     source = _require_nifti(image_path)
     if type(sw_batch_size) is not int or sw_batch_size <= 0:
         raise InvalidInputError("sw_batch_size must be a positive integer")
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     mask_path = output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[source]
     )["mask"]
@@ -121,10 +131,12 @@ def run(
     reader_affine = transforms.reader_affine(volume)
     network_input, geometry = transforms.preprocess(volume.data, reader_affine)
     del volume
+    if precision == "tf32":
+        request_tf32(True)
     mx = cast(MlxRuntime, import_mlx())
     from unest_mlx.mlx_predictor import UNesTPredictor
 
-    network = _load_network(weights, mx=mx)
+    network = _load_network(weights, mx=mx, precision=precision)
     predictor = UNesTPredictor(network, mx=mx, sw_batch_size=sw_batch_size)
     try:
         logits = predictor(network_input[None])
@@ -181,6 +193,7 @@ def run(
                 "sw_batch_size": sw_batch_size,
                 "overlap": 0.5,
             },
+            "precision": precision,
             "mlx_device": str(mx.default_device()),
             "duration_seconds": round(time.perf_counter() - started, 3),
         },
@@ -197,7 +210,12 @@ def _require_nifti(path: str | os.PathLike[str]) -> Path:
     return source
 
 
-def _load_network(path: Path, *, mx: MlxRuntime) -> NativeNetwork:
+def _load_network(
+    path: Path,
+    *,
+    mx: MlxRuntime,
+    precision: Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"] = "source-fp32",
+) -> NativeNetwork:
     """Load ``path``, check it against the released inventory and build the MLX network."""
 
     from unest_mlx import mlx_weights
@@ -206,4 +224,4 @@ def _load_network(path: Path, *, mx: MlxRuntime) -> NativeNetwork:
     weights = load_tensors(
         path, model_id="unest", label="UNesT", shapes=mlx_weights.required_shapes()
     )
-    return UNesT(weights, mx=mx)
+    return UNesT(weights, mx=mx, precision=precision)

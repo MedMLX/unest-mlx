@@ -5,10 +5,15 @@ Uses reduced-width seeded weights and an HCC-TACE CT input.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
 from typing import cast
 
 import numpy as np
 import pytest
+from medmlx_core.errors import InvalidInputError
+from medmlx_core.nax_conv import nax_available
 from medmlx_core.typing import MlxRuntime
 
 from tests._contracts import LevelMetadata, WindowMetadata
@@ -62,3 +67,82 @@ def test_transformer_levels_match_upstream(level: int, mx: MlxRuntime) -> None:
         assert_upstream_close(
             cast(FloatArray, np.array(actual)), fixture["output"], f"level_{level}"
         )
+
+
+def test_fast_fp32_window_matches_upstream(mx: MlxRuntime) -> None:
+    """Compare fast-fp32 (NAX split-FP16) full graph against upstream window tiles."""
+    with np.load(recording("unest_window_0"), allow_pickle=False) as fixture:
+        info = cast(WindowMetadata, fixture_metadata(fixture))
+    shapes = {key: tuple(shape) for key, shape in info["required_shapes"].items()}
+    weights = small_weights(shapes, info["weights_seed"])
+    network = UNesT(
+        {key: mx.array(value) for key, value in weights.items()},
+        mx=mx,
+        precision="fast-fp32",
+    )
+    output = network(mx.array(window_input()))
+    mx.eval(output)
+    actual_all = cast(FloatArray, np.array(output))
+    for part in range(8):
+        with np.load(recording(f"unest_window_{part}"), allow_pickle=False) as tile:
+            tile_info = cast(WindowMetadata, fixture_metadata(tile))
+            actual = actual_all[:, :, tile_info["depth_start"] : tile_info["depth_stop"]]
+            assert_upstream_close(actual, tile["output"], "window")
+
+
+def test_fast_fp16_window_close_to_source_fp32(
+    mx: MlxRuntime, window_output: FloatArray
+) -> None:
+    """Verify fast-fp16 returns finite float32 logits close to source-fp32."""
+    with np.load(recording("unest_window_0"), allow_pickle=False) as fixture:
+        info = cast(WindowMetadata, fixture_metadata(fixture))
+    shapes = {key: tuple(shape) for key, shape in info["required_shapes"].items()}
+    weights = small_weights(shapes, info["weights_seed"])
+    network = UNesT(
+        {key: mx.array(value) for key, value in weights.items()},
+        mx=mx,
+        precision="fast-fp16",
+    )
+    output = network(mx.array(window_input()))
+    mx.eval(output)
+    fp16 = cast(FloatArray, np.array(output))
+    assert fp16.dtype == np.float32 and np.isfinite(fp16).all()
+    assert np.max(np.abs(fp16 - window_output)) < 5e-3
+    assert np.mean(fp16.argmax(axis=1) == window_output.argmax(axis=1)) > 0.998
+
+
+def test_tf32_requires_early_opt_in_and_runs_in_fresh_process(
+    tmp_path: Path, mx: MlxRuntime, window_output: FloatArray
+) -> None:
+    """Reject late tf32 after full-FP32 initialization; succeed in a fresh M5 process."""
+    with np.load(recording("unest_window_0"), allow_pickle=False) as fixture:
+        info = cast(WindowMetadata, fixture_metadata(fixture))
+    shapes = {key: tuple(shape) for key, shape in info["required_shapes"].items()}
+    weights = small_weights(shapes, info["weights_seed"])
+    with pytest.raises(InvalidInputError, match="precision='tf32'"):
+        UNesT({key: mx.array(value) for key, value in weights.items()}, mx=mx, precision="tf32")
+
+    if not nax_available(mx):
+        return
+    weights_path = tmp_path / "weights.safetensors"
+    mx.save_safetensors(str(weights_path), {k: mx.array(v) for k, v in weights.items()})
+    in_path = tmp_path / "in.npy"
+    out_path = tmp_path / "tf32.npy"
+    np.save(in_path, window_input())
+    code = (
+        "import numpy as np\n"
+        "from medmlx_core import request_tf32\n"
+        "from medmlx_core.runtime import import_mlx\n"
+        "from unest_mlx import UNesT\n"
+        "request_tf32(True)\n"
+        "mx = import_mlx()\n"
+        f"w = mx.load({str(weights_path)!r})\n"
+        "net = UNesT(w, mx=mx, precision='tf32')\n"
+        f"out = net(mx.array(np.load({str(in_path)!r})))\n"
+        "mx.eval(out)\n"
+        f"np.save({str(out_path)!r}, np.array(out))\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+    tf32 = cast(FloatArray, np.load(out_path))
+    assert tf32.dtype == np.float32 and np.isfinite(tf32).all()
+    assert np.max(np.abs(tf32 - window_output)) < 1e-3

@@ -155,3 +155,30 @@ def test_rejects_missing_or_unconverted_weights(
     given = weights if defect == "file" else folder
     with pytest.raises(AssetNotReadyError):
         medmlx.run(image_path=image, weights_path=given, output_dir=tmp_path / "out")
+
+
+def test_run_rejects_invalid_precision_and_cli_exposes_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject unknown precision before download and expose --precision via medmlx CLI."""
+    import argparse
+    from typing import Literal
+
+    from medmlx_core.cli import add_options
+
+    def download(model_id: str) -> NoReturn:
+        raise AssertionError(f"downloaded {model_id} before checking arguments")
+
+    monkeypatch.setattr(core_weights, "weights_dir", download)
+    source = tmp_path / "scan.nii.gz"
+    source.write_bytes(b"unread")
+    with pytest.raises(InvalidInputError, match="precision"):
+        medmlx.run(
+            image_path=source,
+            output_dir=tmp_path / "out",
+            precision=cast(Literal["source-fp32"], "bad"),
+        )
+    parser = argparse.ArgumentParser()
+    add_options(parser, medmlx.run)
+    action = next(item for item in parser._actions if item.dest == "precision")
+    assert tuple(action.choices or ()) == ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
