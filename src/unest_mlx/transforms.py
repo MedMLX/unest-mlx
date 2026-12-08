@@ -31,24 +31,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import cast
 
-import nibabel as nib_runtime
 import numpy as np
 from medmlx_core import transforms as core_transforms
 from medmlx_core.geometry import AFFINE_TOL as AFFINE_TOL
 from medmlx_core.geometry import fma as fma
 from medmlx_core.metal_resample import bundle_resample
-from medmlx_core.volumes import Volume
 from numpy.typing import ArrayLike, NDArray
 
 from unest_mlx._typing import (
     DoubleArray,
     FloatArray,
-    Nibabel,
-    NumpyFlip,
-    RealArray,
 )
-
-nib = cast(Nibabel, nib_runtime)
 
 PIXDIM = (1.0, 1.0, 1.0)
 AXCODES = "RAS"
@@ -62,6 +55,9 @@ _THREADS = min(8, os.cpu_count() or 1)
 _BLOCK_VOXELS = max(1, (1 << 21) // _THREADS)
 # Float32 lanes used by the pinned Torch reference's vectorized softmax.
 _VECTOR_LANES = 8
+# Largest float32 whose expf is finite (0x42b17217); larger values overflow to +inf.
+_EXP_OVERFLOW = np.float32(88.72283)
+_EXP_UNDERFLOW = np.float32(-104)
 
 
 @dataclass(frozen=True)
@@ -102,82 +98,7 @@ def _each_block(starts: range, work: Callable[[int], None]) -> None:
             task.result()
 
 
-def spatial_resample(
-    image: RealArray,
-    src_affine: DoubleArray,
-    dst_affine: DoubleArray,
-    spatial_size: tuple[int, ...],
-    *,
-    channel_argmax: bool = False,
-) -> tuple[FloatArray, DoubleArray]:
-    """MONAI ``SpatialResample`` (bilinear, border, float64); returns float32 data and affine.
-
-    ``channel_argmax`` returns float32 ``argmax`` labels ``(1, *spatial_size)`` of the
-    resampled float32 data instead, computed per slab on Metal.
-
-    ``image`` is ``(C, X, Y, Z)`` on the grid ``src_affine``; the result is sampled onto
-    ``dst_affine`` with ``spatial_size`` voxels. The data is returned unresampled
-    (cast to float32) when the shapes are ``np.allclose`` and either the affines or
-    their relative transform and identity are ``np.allclose`` with ``atol=AFFINE_TOL``.
-    These comparisons retain NumPy's default relative tolerance as well.
-    """
-
-    return bundle_resample(
-        image.astype(np.float32, copy=False), src_affine, dst_affine, spatial_size,
-        arithmetic="small-bmm", argmax=channel_argmax,
-    )
-
-
-# --- orientation --------------------------------------------------------------------
-
-
-def _orientation[T: np.bool_ | np.integer | np.floating](
-    image: NDArray[T], affine: DoubleArray, axcodes: str | tuple[str, ...]
-) -> tuple[NDArray[T], DoubleArray]:
-    """Flip and permute the spatial axes of a ``(C, X, Y, Z)`` array to follow ``axcodes``.
-
-    No interpolation: only axis flips and transposes. Returns a contiguous array and the
-    affine of the reordered grid.
-    """
-    shape = tuple(int(value) for value in image.shape[1:])
-    source = nib.io_orientation(np.array(affine, dtype=np.float64, copy=True))
-    target = nib.orientations.axcodes2ornt(axcodes)
-    ornt = nib.orientations.ornt_transform(source, target)
-    xform = nib.orientations.inv_ornt_aff(ornt, shape)
-    ornt[:, 0] += 1
-    ornt = np.concatenate([np.array([[0, 1]]), ornt])
-    axes = [axis for axis, flip in enumerate(ornt[:, 1]) if flip == -1]
-    transpose = np.arange(len(shape) + 1)
-    transpose[: len(ornt)] = np.argsort(ornt[:, 0])
-    if axes:
-        image = cast(NumpyFlip, np.flip)(image, axis=axes)
-    if not np.all(transpose == np.arange(image.ndim)):
-        image = np.transpose(image, transpose.tolist())
-    return np.ascontiguousarray(image), np.asarray(affine, dtype=np.float64) @ xform
-
-
 # --- bundle pipeline ----------------------------------------------------------------
-
-
-def reader_affine(volume: Volume[np.float32]) -> DoubleArray:
-    """The affine MONAI's nibabel reader continues with after its header correction.
-
-    ``read_volume`` has converted meter and micron headers to millimeters, so the
-    fields are the header's values in mm, as MONAI reads an mm header.
-    """
-
-    # NIfTI-1 stores its fields as float32 and NIfTI-2 as float64.
-    header_float = np.float64 if volume.header["pixdim"].dtype == np.float64 else np.float32
-    affine, _ = core_transforms.correct_nifti_header(
-        volume.affine,
-        volume.zooms,
-        volume.sform,
-        volume.sform_code,
-        volume.qform,
-        volume.qform_code,
-        header_float=header_float,
-    )
-    return affine
 
 
 def preprocess(data: FloatArray, affine: DoubleArray) -> tuple[FloatArray, Geometry]:
@@ -186,11 +107,11 @@ def preprocess(data: FloatArray, affine: DoubleArray) -> tuple[FloatArray, Geome
     Args:
         data: Float32 voxel values in Hounsfield units, in the reader's storage order
             ``(X, Y, Z)``.
-        affine: The reader's 4x4 voxel-to-world affine (``reader_affine``).
+        affine: The reader's 4x4 voxel-to-world affine (``read_monai_volume``).
 
     Returns:
         The volume reoriented to RAS, bilinearly resampled to 1 mm spacing and scaled to
-        [0, 1], plus the ``Geometry`` needed by ``labels_from_probabilities``. An axis
+        [0, 1], plus the ``Geometry`` needed by ``labels_from_logits``. An axis
         whose spacing is already within ``AFFINE_TOL`` of 1 mm keeps its spacing rather
         than being snapped, as in MONAI's ``Spacing``.
     """
@@ -228,10 +149,17 @@ def _fma32(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> FloatArray:
 def _sleef_expf(values: FloatArray) -> FloatArray:
     """SLEEF ``expf_u10`` with fused multiply-adds, Torch's ``Vectorized<float>::exp``."""
 
-    q = np.rint(values * np.float32(1.442695040888963407359924681001892137426645954152985934))
-    q = q.astype(np.int32)
+    underflow = values < _EXP_UNDERFLOW
+    overflow = values > _EXP_OVERFLOW
+    # Mask non-finite and out-of-range lanes before rint().astype(int32) so -inf,
+    # +inf, NaN, and x > 88.72283 never trigger float-to-int32 UB or exponent overflow.
+    in_range = (values >= _EXP_UNDERFLOW) & (values <= _EXP_OVERFLOW)
+    safe = np.where(in_range, values, np.float32(0.0))
+    q = np.rint(
+        safe * np.float32(1.442695040888963407359924681001892137426645954152985934)
+    ).astype(np.int32)
     qf = q.astype(np.float32)
-    s = _fma32(qf, np.float32(-0.693145751953125), values)
+    s = _fma32(qf, np.float32(-0.693145751953125), safe)
     s = _fma32(qf, np.float32(-1.428606765330187045e-06), s)
     u = np.float32(0.000198527617612853646278381)
     for coefficient in (
@@ -243,12 +171,12 @@ def _sleef_expf(values: FloatArray) -> FloatArray:
     ):
         u = _fma32(u, s, np.float32(coefficient))
     u = np.float32(1.0) + _fma32(s * s, u, s)
-    underflow = values < np.float32(-104)
-    q = np.where(underflow, 0, q)  # Those lanes return zero; keep their scaling finite.
     half = q >> 1
     u = u * ((half + 127) << 23).astype(np.int32).view(np.float32)
     u = u * ((q - half + 127) << 23).astype(np.int32).view(np.float32)
-    return np.where(underflow, np.float32(0), u).astype(np.float32)
+    u = np.where(underflow, np.float32(0.0), u)
+    u = np.where(overflow, np.float32(np.inf), u)
+    return np.where(np.isnan(values), values, u).astype(np.float32)
 
 
 def _source_softmax(block: FloatArray, scalar: bool) -> FloatArray:
@@ -297,25 +225,6 @@ def softmax(logits: FloatArray, *, out: FloatArray | None = None) -> FloatArray:
     return output.reshape(logits.shape)
 
 
-def labels_from_probabilities(probabilities: FloatArray, geometry: Geometry) -> FloatArray:
-    """Invert spacing then orientation and take the argmax: ``(X, Y, Z)`` float32 labels.
-
-    ``probabilities`` is ``(C, *geometry.network_shape)``; the result is on the reader
-    grid. The argmax runs per resampling block, and orientation, a spatial
-    flip/transpose, then moves one label channel, so the resampled probabilities are
-    never stored on the reader grid.
-    """
-
-    labels, affine = spatial_resample(
-        probabilities,
-        geometry.network_affine,
-        geometry.oriented_affine,
-        geometry.oriented_shape,
-        channel_argmax=True,
-    )
-    return _source_orientation(labels, affine, geometry)
-
-
 def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
     """Restore source-grid labels directly from network logits in depth slabs."""
     size = int(np.prod(logits.shape[1:]))
@@ -333,10 +242,6 @@ def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
         logits, geometry.network_affine, geometry.oriented_affine, geometry.oriented_shape,
         arithmetic="small-bmm", argmax=True, softmax=exact,
     )
-    return _source_orientation(labels, affine, geometry)
-
-
-def _source_orientation(labels: FloatArray, affine: DoubleArray, geometry: Geometry) -> FloatArray:
-    axcodes = nib.orientations.aff2axcodes(geometry.original_affine)
-    return _orientation(labels, affine, axcodes)[0][0]
+    axcodes = core_transforms.axis_codes(geometry.original_affine)
+    return core_transforms.orient(labels, affine, axcodes)[0][0]
 

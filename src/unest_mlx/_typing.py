@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
@@ -13,42 +13,10 @@ if TYPE_CHECKING:
     from mlx.core import array
 
 
-type RealArray = NDArray[np.bool_ | np.integer | np.floating]
 type FloatArray = NDArray[np.float32]
 type DoubleArray = NDArray[np.float64]
 type IntArray = NDArray[np.int_]
 type NativeNetwork = Callable[[array], array]
-
-
-class Orientations(Protocol):
-    def aff2axcodes(self, affine: DoubleArray) -> tuple[str, ...]:
-        """Derive axis codes from an affine."""
-        ...
-    def axcodes2ornt(self, axcodes: str | tuple[str, ...]) -> DoubleArray:
-        """Convert axis codes to an orientation transform."""
-        ...
-    def ornt_transform(self, start: DoubleArray, end: DoubleArray) -> DoubleArray:
-        """Compute the transform between two orientations."""
-        ...
-    def inv_ornt_aff(self, ornt: DoubleArray, shape: tuple[int, ...]) -> DoubleArray:
-        """Return the inverse voxel affine for an orientation and shape."""
-        ...
-
-
-class Nibabel(Protocol):
-    """The nibabel orientation helpers the inverse transforms call."""
-
-    orientations: Orientations
-
-    def io_orientation(self, affine: DoubleArray) -> DoubleArray:
-        """Derive voxel-axis orientation from an affine."""
-        ...
-
-
-class NumpyFlip(Protocol):
-    def __call__[T: np.generic](self, values: NDArray[T], *, axis: list[int]) -> NDArray[T]:
-        """Flip a host array along the requested axes."""
-        ...
 
 
 class Label(TypedDict):

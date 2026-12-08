@@ -6,7 +6,7 @@ from typing import cast
 import nibabel as nib_runtime
 import numpy as np
 import pytest
-from medmlx_core.volumes import read_volume, write_volume
+from medmlx_core.volumes import read_monai_volume, read_volume, write_volume
 
 from tests._contracts import NiftiIo, RecordedTransforms
 from tests.fixture_cases import (
@@ -44,9 +44,10 @@ def case(request: pytest.FixtureRequest, tmp_path: Path) -> Case:
     volume = read_volume(path)
     assert np.array_equal(volume.data, expected["input_data"])
     assert np.array_equal(volume.affine, expected["input_affine"])
-    affine = transforms.reader_affine(volume)
-    assert np.array_equal(affine, expected["reader_affine"])
-    return affine, volume.data, cast(RecordedTransforms, expected)
+    monai_volume = read_monai_volume(path)
+    assert np.array_equal(monai_volume.data, expected["input_data"])
+    assert np.array_equal(monai_volume.affine, expected["reader_affine"])
+    return monai_volume.affine, monai_volume.data, cast(RecordedTransforms, expected)
 
 
 def test_preprocessing_matches_monai_bitwise(case: Case) -> None:
@@ -65,10 +66,9 @@ def test_postprocessing_matches_monai_bitwise(case: Case) -> None:
     _, geometry = transforms.preprocess(data, affine)
     probabilities = transforms.softmax(expected["logits"])
     assert np.array_equal(probabilities, expected["probabilities"])
-    labels = transforms.labels_from_probabilities(probabilities, geometry)
+    labels = transforms.labels_from_logits(expected["logits"], geometry)
     assert labels.dtype == expected["saved"].dtype == np.float32
     assert np.array_equal(labels, expected["labels"])
-    assert np.array_equal(transforms.labels_from_logits(expected["logits"], geometry), labels)
     assert np.array_equal(labels, expected["saved"])
     # Header correction defines the reader grid preserved by upstream inversion/writing.
     assert np.array_equal(expected["saved_affine"], expected["reader_affine"])

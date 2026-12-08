@@ -20,12 +20,12 @@ from typing import Literal, cast
 import numpy as np
 from medmlx_core import request_tf32
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
-from medmlx_core.files import output_targets, publish
+from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
 from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import axis_codes
 from medmlx_core.typing import MlxRuntime
-from medmlx_core.volumes import read_volume, write_volume
+from medmlx_core.volumes import read_monai_volume, write_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
 from unest_mlx._typing import Label, NativeNetwork, RunResult
@@ -89,8 +89,8 @@ def run(
         precision: Numerical precision mode: ``"source-fp32"`` (default, exact
             source-parity FP32), ``"fast-fp32"`` (FP32 + exact split-FP16 NAX),
             ``"tf32"`` (M5 TF32 matmuls + NAX), or ``"fast-fp16"`` (FP16 NAX
-            convolutions and transformer matmuls with FP32 normalization, softmax,
-            deconv, and output logits).
+            convolutions, deconv, and transformer matmuls with FP32 normalization,
+            softmax, and output logits).
 
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
@@ -102,10 +102,10 @@ def run(
 
     Raises:
         InvalidInputError: The image is missing, not a finite 3D NIfTI with a valid
-            affine and float32-range voxels (``medmlx_core.volumes.read_volume``), has an
-            unknown spatial unit, ``overwrite`` is not a bool, ``precision`` is invalid
-            (or ``tf32`` cannot be activated), ``output_dir`` is not a directory, or
-            the mask exists and ``overwrite`` is false.
+            affine and float32-range voxels (``medmlx_core.volumes.read_monai_volume``),
+            has an unknown spatial unit, ``overwrite`` is not a bool, ``precision`` is
+            invalid (or ``tf32`` cannot be activated), ``output_dir`` is not a directory,
+            or the mask exists and ``overwrite`` is false.
         AssetNotReadyError: ``weights_path`` is not a folder, or its
             ``unest.safetensors`` is missing, unreadable or does not match the released
             tensor inventory.
@@ -116,7 +116,9 @@ def run(
 
     started = time.perf_counter()
     # Check every argument before downloading weights or loading MLX.
-    source = _require_nifti(image_path)
+    source = input_file("image_path", image_path).absolute()
+    if not source.name.endswith((".nii", ".nii.gz")):
+        raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     if type(sw_batch_size) is not int or sw_batch_size <= 0:
         raise InvalidInputError("sw_batch_size must be a positive integer")
     if precision not in _PRECISIONS:
@@ -127,8 +129,8 @@ def run(
     weights = weights_file("unest", weights_path, "unest.safetensors")
     from unest_mlx import transforms
 
-    volume = read_volume(source)
-    reader_affine = transforms.reader_affine(volume)
+    volume = read_monai_volume(source)
+    reader_affine = volume.affine
     if precision == "tf32":
         request_tf32(True)
     mx = cast(MlxRuntime, import_mlx())
@@ -151,8 +153,16 @@ def run(
     del logits
     if labels.shape != geometry.original_shape:
         raise ModelExecutionError("UNesT mask does not match the input grid")
-    if not set(np.unique(labels).tolist()) <= {label["value"] for label in LABELS}:
+    flat = labels.ravel()
+    if flat.size:
+        lo = float(flat.min())
+        hi = float(flat.max())
+        if not (np.isfinite(lo) and np.isfinite(hi) and lo >= 0.0 and hi < len(LABELS)):
+            raise ModelExecutionError("UNesT exported labels outside the bundle contract")
+    label_ids = flat.astype(np.uint8)
+    if not np.array_equal(label_ids, flat):
         raise ModelExecutionError("UNesT exported labels outside the bundle contract")
+    counts = np.bincount(label_ids, minlength=len(LABELS))
     # Like MONAI's NibabelWriter: float32 labels, sform and qform code 1, mm units.
     publish(
         {
@@ -175,7 +185,7 @@ def run(
             "weights_revision": weights_revision(weights.parent),
             "labels": [cast(Label, dict(label)) for label in LABELS],
             "voxel_counts": {
-                str(label["name"]): int(np.count_nonzero(labels == label["value"]))
+                str(label["name"]): int(counts[label["value"]])
                 for label in LABELS
             },
             "shape": [int(value) for value in labels.shape],
@@ -192,16 +202,6 @@ def run(
             "duration_seconds": round(time.perf_counter() - started, 3),
         },
     }
-
-
-def _require_nifti(path: str | os.PathLike[str]) -> Path:
-    """Validate the input NIfTI path without resolving its symlinks."""
-    source = Path(path).expanduser().absolute()
-    if not source.name.endswith((".nii", ".nii.gz")):
-        raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
-    if not source.is_file():
-        raise InvalidInputError(f"image_path does not exist: {source}")
-    return source
 
 
 def _load_network(
