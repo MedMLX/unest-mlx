@@ -75,29 +75,21 @@ class UNesTPredictor:
             raise InvalidInputError(f"{self.network_label} input must be finite float32")
         from medmlx_core.sliding_window import sliding_window_inference
 
-        valid: array | None = None
-
-        def predict(batch: array) -> array:
-            nonlocal valid
-            # The stitcher has materialized the preceding batch before this call.
-            # Check its scalar flag, including any logits outside the output crop.
-            if valid is not None and not valid.item():
-                raise RuntimeError(f"{self.network_label} produced non-finite logits")
-            result = self.network(batch)
-            valid = self.mx.all(self.mx.isfinite(result))
-            self.mx.async_eval(result, valid)
-            return result
-
-        output = sliding_window_inference(
-            cast(FloatArray, host),
-            roi_size=(96, 96, 96),
-            sw_batch_size=self.sw_batch_size,
-            predictor=predict,
-            overlap=0.5,
-            overlap_prediction=True,
-        )
-        if valid is not None and not valid.item():
-            raise RuntimeError(f"{self.network_label} produced non-finite logits")
+        try:
+            output = sliding_window_inference(
+                cast(FloatArray, host),
+                roi_size=(96, 96, 96),
+                sw_batch_size=self.sw_batch_size,
+                predictor=self.network,
+                overlap=0.5,
+                accumulation="mlx",
+                overlap_prediction=True,
+                check_finite=True,
+            )
+        except ValueError as error:
+            if "non-finite" in str(error):
+                raise RuntimeError(f"{self.network_label} produced non-finite logits") from error
+            raise
         return output
 
     def __call__(self, values: HostArray | array) -> FloatArray:
