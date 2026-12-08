@@ -68,6 +68,7 @@ def test_postprocessing_matches_monai_bitwise(case: Case) -> None:
     labels = transforms.labels_from_probabilities(probabilities, geometry)
     assert labels.dtype == expected["saved"].dtype == np.float32
     assert np.array_equal(labels, expected["labels"])
+    assert np.array_equal(transforms.labels_from_logits(expected["logits"], geometry), labels)
     assert np.array_equal(labels, expected["saved"])
     # Header correction defines the reader grid preserved by upstream inversion/writing.
     assert np.array_equal(expected["saved_affine"], expected["reader_affine"])

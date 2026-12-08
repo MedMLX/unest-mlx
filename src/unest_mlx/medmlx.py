@@ -129,11 +129,11 @@ def run(
 
     volume = read_volume(source)
     reader_affine = transforms.reader_affine(volume)
-    network_input, geometry = transforms.preprocess(volume.data, reader_affine)
-    del volume
     if precision == "tf32":
         request_tf32(True)
     mx = cast(MlxRuntime, import_mlx())
+    network_input, geometry = transforms.preprocess(volume.data, reader_affine)
+    del volume
     from unest_mlx.mlx_predictor import UNesTPredictor
 
     network = _load_network(weights, mx=mx, precision=precision)
@@ -147,14 +147,8 @@ def run(
         raise ModelExecutionError(
             f"UNesT logits {logits.shape} do not match {geometry.network_shape}"
         )
-    # Softmax into the logits buffer when it is contiguous, then drop the logits so
-    # they are not held alongside the probabilities during resampling.
-    probabilities = transforms.softmax(
-        logits, out=logits if logits.flags.c_contiguous else None
-    )
+    labels = transforms.labels_from_logits(logits, geometry)
     del logits
-    labels = transforms.labels_from_probabilities(probabilities, geometry)
-    del probabilities
     if labels.shape != geometry.original_shape:
         raise ModelExecutionError("UNesT mask does not match the input grid")
     if not set(np.unique(labels).tolist()) <= {label["value"] for label in LABELS}:

@@ -1,4 +1,4 @@
-"""NumPy port of the renal UNesT bundle's MONAI 1.6.0 image transforms.
+"""Image geometry and label restoration for the MONAI 1.6.0 renal UNesT bundle.
 
 The pinned bundle configuration (``configs/inference.json``, no ``_disabled_`` steps)
 preprocesses with ``LoadImaged`` (nibabel reader) -> ``EnsureChannelFirstd`` ->
@@ -12,13 +12,11 @@ are the array's own storage axes (after ``preprocess`` they are the RAS axes). A
 are float64 4x4 voxel-to-world matrices in millimeters, as in nibabel.
 
 Header correction, orientation, spacing and intensity scaling on the way in come from
-``medmlx_core.transforms``. The inverse resampling with argmax, orientation back to the
-reader grid and the softmax stay here: core's inverse resampling gives the same labels
-but is slower on this runtime's output grids.
+``medmlx_core.transforms``. Metal restores the recorded bundle grid before inverse orientation.
 
 MONAI resamples through Torch ``affine_grid`` and ``grid_sample`` in float64.
 The affine arithmetic and vectorized softmax follow the pinned Torch reference
-recorded on macOS arm64 with one thread. The NumPy implementation preserves the
+recorded on macOS arm64 with one thread. The implementation preserves the
 reference's multiply-add grouping and float32 exponential rounding. Preprocessing,
 probabilities, inversion, labels, and written grids are compared exactly with those
 upstream recordings (synthetic inputs only); other recording platforms are outside the
@@ -27,7 +25,6 @@ package's scope.
 
 from __future__ import annotations
 
-import itertools
 import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +34,9 @@ from typing import cast
 import nibabel as nib_runtime
 import numpy as np
 from medmlx_core import transforms as core_transforms
+from medmlx_core.geometry import AFFINE_TOL as AFFINE_TOL
+from medmlx_core.geometry import fma as fma
+from medmlx_core.metal_resample import bundle_resample
 from medmlx_core.volumes import Volume
 from numpy.typing import ArrayLike, NDArray
 
@@ -50,12 +50,11 @@ from unest_mlx._typing import (
 
 nib = cast(Nibabel, nib_runtime)
 
-AFFINE_TOL = 1e-3
 PIXDIM = (1.0, 1.0, 1.0)
 AXCODES = "RAS"
 # ScaleIntensityRanged window: -175..250 HU is mapped linearly to 0..1 and clipped.
 A_MIN, A_MAX, B_MIN, B_MAX = -175, 250, 0.0, 1.0
-# Resampling and softmax blocks run concurrently, each with its own temporaries.
+# The source softmax evaluates disjoint spatial blocks concurrently.
 _THREADS = min(8, os.cpu_count() or 1)
 # Output voxels per block. The concurrent blocks together span the 2**21 voxels
 # that bounded the serial loop's float64 temporaries, so threading does not
@@ -63,7 +62,6 @@ _THREADS = min(8, os.cpu_count() or 1)
 _BLOCK_VOXELS = max(1, (1 << 21) // _THREADS)
 # Float32 lanes used by the pinned Torch reference's vectorized softmax.
 _VECTOR_LANES = 8
-_SPLIT = 134217729.0  # 2**27 + 1, Veltkamp splitting constant for float64
 
 
 @dataclass(frozen=True)
@@ -84,262 +82,12 @@ class Geometry:
     network_shape: tuple[int, int, int]
 
 
-# --- exact float64 arithmetic used by Torch's CPU kernels -------------------------
-# These helpers reproduce Torch's CPU rounding (fused multiply-add, summation order) so
-# that sampling coordinates match the reference recordings exactly.
-
-
 def _two_sum(a: DoubleArray, b: DoubleArray) -> tuple[DoubleArray, DoubleArray]:
     """Error-free sum (Knuth): ``(s, e)`` with ``s = fl(a + b)`` and ``a + b = s + e``."""
 
     total = a + b
     shifted = total - a
     return total, (a - (total - shifted)) + (b - shifted)
-
-
-def _two_product(a: DoubleArray, b: DoubleArray) -> tuple[DoubleArray, DoubleArray]:
-    """Error-free product (Veltkamp-Dekker split): ``(p, e)`` with ``a * b = p + e`` exactly."""
-
-    product = a * b
-    scaled_a = _SPLIT * a
-    high_a = scaled_a - (scaled_a - a)
-    low_a = a - high_a
-    scaled_b = _SPLIT * b
-    high_b = scaled_b - (scaled_b - b)
-    low_b = b - high_b
-    error = ((high_a * high_b - product) + high_a * low_b + low_a * high_b) + low_a * low_b
-    return product, error
-
-
-def fma(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> DoubleArray:
-    """Correctly rounded float64 ``a * b + c`` (Boldo-Melquiond, rounding to odd)."""
-
-    a, b, c = np.broadcast_arrays(
-        np.asarray(a, np.float64), np.asarray(b, np.float64), np.asarray(c, np.float64)
-    )
-    product_high, product_low = _two_product(a, b)
-    sum_high, sum_low = _two_sum(c, product_high)
-    tail, error = _two_sum(sum_low, product_low)
-    even = (tail.view(np.int64) & 1) == 0
-    toward = np.where(error > 0, np.inf, -np.inf)
-    tail = np.where((error != 0) & even, np.nextafter(tail, toward), tail)
-    return sum_high + tail
-
-
-def _torch_mm(left: DoubleArray, right: DoubleArray) -> DoubleArray:
-    """Reference multiply-add grouping for float64 4x4 affine products."""
-
-    first = fma(left[:, 2:3], right[2:3, :], left[:, 0:1] * right[0:1, :])
-    second = fma(left[:, 3:4], right[3:4, :], left[:, 1:2] * right[1:2, :])
-    return first + second
-
-
-def _torch_bmm_small(left: DoubleArray, right: DoubleArray) -> DoubleArray:
-    """Torch's naive CPU ``bmm`` kernel, used below 400 multiply-adds."""
-
-    total = np.zeros((left.shape[0], right.shape[1]), dtype=np.float64)
-    for index in range(left.shape[1]):
-        total = total + left[:, index : index + 1] * right[index : index + 1, :]
-    return total
-
-
-# --- resampling ---------------------------------------------------------------------
-
-
-def _normalize_transform(shape: tuple[int, ...]) -> DoubleArray:
-    """Build an align-corners-false voxel-to-normalized coordinate transform."""
-    size = np.asarray(shape, dtype=np.float64)
-    norm = size.copy()
-    norm[norm <= 0.0] = 2.0
-    norm = 2.0 / norm
-    matrix = np.diag(np.concatenate((norm, np.ones(1))))
-    matrix[:-1, -1] = 1.0 / size - 1.0
-    return matrix
-
-
-def _base_axis(steps: int) -> DoubleArray:
-    """Torch's float64 ``linspace(-1, 1)`` scaled for ``align_corners=False``."""
-
-    if steps <= 1:
-        return np.zeros(1)
-    step = (1.0 - -1.0) / (steps - 1)
-    index = np.arange(steps, dtype=np.float64)
-    values = np.where(
-        index < steps // 2, fma(step, index, -1.0), fma(-step, (steps - 1) - index, 1.0)
-    )
-    return (values * (steps - 1)) / steps
-
-
-def _source_index(coordinate: DoubleArray, size: int) -> DoubleArray:
-    # Normalized [-1, 1] coordinate -> source voxel index (align_corners=False),
-    # clamped to the border (padding_mode="border").
-    """Convert normalized coordinates to border-clamped source voxel indices."""
-    coordinate = ((coordinate + 1) * size - 1) / 2
-    return np.minimum(float(size - 1), np.maximum(coordinate, 0.0))
-
-
-def _sample(values: RealArray, size: tuple[int, ...], grid: list[DoubleArray]) -> DoubleArray:
-    """Torch 3D ``grid_sample`` (bilinear, border, ``align_corners=False``).
-
-    ``values`` is the source flattened to ``(C, D*H*W)`` and ``size`` its ``(D, H, W)``.
-    ``grid`` holds the normalized x, y, z coordinates (x runs along the last array axis)
-    of each output voxel in a block. Returns float64 ``(C, *grid[0].shape)``.
-    """
-
-    depth, height, width = size
-    ix = _source_index(grid[0], width)
-    iy = _source_index(grid[1], height)
-    iz = _source_index(grid[2], depth)
-    x0 = np.floor(ix).astype(np.int64)
-    y0 = np.floor(iy).astype(np.int64)
-    z0 = np.floor(iz).astype(np.int64)
-    x1, y1, z1 = x0 + 1, y0 + 1, z0 + 1
-    corners = (
-        (z0, y0, x0, (x1 - ix) * (y1 - iy) * (z1 - iz)),
-        (z0, y0, x1, (ix - x0) * (y1 - iy) * (z1 - iz)),
-        (z0, y1, x0, (x1 - ix) * (iy - y0) * (z1 - iz)),
-        (z0, y1, x1, (ix - x0) * (iy - y0) * (z1 - iz)),
-        (z1, y0, x0, (x1 - ix) * (y1 - iy) * (iz - z0)),
-        (z1, y0, x1, (ix - x0) * (y1 - iy) * (iz - z0)),
-        (z1, y1, x0, (x1 - ix) * (iy - y0) * (iz - z0)),
-        (z1, y1, x1, (ix - x0) * (iy - y0) * (iz - z0)),
-    )
-    output = np.zeros((values.shape[0], *ix.shape), dtype=np.float64)
-    for z, y, x, weight in corners:
-        inside = (x < width) & (y < height) & (z < depth)
-        flat = (np.minimum(z, depth - 1) * height + np.minimum(y, height - 1)) * width
-        flat = flat + np.minimum(x, width - 1)
-        # Gathering float32 then widening equals Torch's float64 copy of the input.
-        gathered = np.take(values, flat, axis=1).astype(np.float64)
-        output = output + np.where(inside, gathered * weight, 0.0)
-    return output
-
-
-def _sample_separable(
-    values: FloatArray,
-    size: tuple[int, ...],
-    gx: DoubleArray,
-    gy: DoubleArray,
-    gz: DoubleArray,
-) -> DoubleArray:
-    """``_sample`` for an axis-aligned grid given by 1D coordinates along W, H and D.
-
-    Each voxel gets the same corners, ``(x * y) * z`` weights and corner sum order as
-    ``_sample``, so the result is identical; the corners are gathered from two depth
-    slabs and their x columns instead of one flat index per voxel and corner.
-    """
-
-    depth, height, width = size
-    ix = _source_index(gx, width)
-    iy = _source_index(gy, height)
-    iz = _source_index(gz, depth)
-    x0 = np.floor(ix).astype(np.int64)
-    y0 = np.floor(iy).astype(np.int64)
-    z0 = np.floor(iz).astype(np.int64)
-    xs, ys, zs = (x0, x0 + 1), (y0, y0 + 1), (z0, z0 + 1)
-    wx = ((xs[1] - ix)[None, None, :], (ix - x0)[None, None, :])
-    wy = ((ys[1] - iy)[None, :, None], (iy - y0)[None, :, None])
-    wz = ((zs[1] - iz)[:, None, None], (iz - z0)[:, None, None])
-    volume = values.reshape(values.shape[0], depth, height, width)
-    slabs = [volume.take(np.minimum(z, depth - 1), axis=1) for z in zs]
-    columns = [[slab.take(np.minimum(x, width - 1), axis=3) for x in xs] for slab in slabs]
-    output = np.zeros((values.shape[0], len(gz), len(gy), len(gx)), dtype=np.float64)
-    term = np.empty_like(output)
-    # Same corner order as ``_sample``: z outermost, x fastest.
-    for cz, cy, cx in itertools.product((0, 1), repeat=3):
-        weight = wx[cx] * wy[cy] * wz[cz]
-        inside = ((xs[cx] < width)[None, None, :] & (ys[cy] < height)[None, :, None]) & (
-            zs[cz] < depth
-        )[:, None, None]
-        gathered = columns[cz][cx].take(np.minimum(ys[cy], height - 1), axis=2)
-        # float32 times float64 is evaluated in float64, as the widened gather was;
-        # corners outside the volume contribute +0.0 as in ``_sample``.
-        np.multiply(gathered, weight, out=term)
-        if not inside.all():
-            np.copyto(term, 0.0, where=~inside)
-        output += term
-    return output
-
-
-def _affine_resample(
-    image: RealArray,
-    xform: DoubleArray,
-    spatial_size: tuple[int, ...],
-    *,
-    channel_argmax: bool = False,
-) -> FloatArray:
-    """MONAI ``AffineTransform(normalized=False, reverse_indexing=True)`` in float64.
-
-    ``image`` is ``(C, D, H, W)``, ``xform`` the 4x4 map from output voxel indices to
-    input voxel indices, and ``spatial_size`` the output ``(D, H, W)``. Returns float32
-    ``(C, *spatial_size)`` sampled bilinearly, with border values extended.
-    With ``channel_argmax`` each block is rounded to float32 and reduced to its first
-    maximal channel, returning float32 labels ``(1, *spatial_size)`` without storing
-    every resampled channel.
-    """
-
-    source_size = tuple(int(value) for value in image.shape[1:])
-    theta = _torch_bmm_small(_normalize_transform(source_size), xform)
-    theta = _torch_bmm_small(theta, np.linalg.inv(_normalize_transform(spatial_size)))
-    # grid_sample orders coordinates (x, y, z) = (last axis ... first axis), the reverse of
-    # array order, so swap the axes of theta on both sides.
-    reverse = [2, 1, 0]
-    theta[:3] = theta[reverse]
-    theta[:, :3] = theta[:, reverse]
-    depth, height, width = spatial_size
-    base_w, base_h, base_d = _base_axis(width), _base_axis(height), _base_axis(depth)
-    # Below 400 multiply-adds Torch's bmm uses its naive kernel, which accumulates the
-    # coordinates in a different order than the fused path below.
-    small = 4 * depth * height * width * 3 < 400
-    # With no rotation or shear each coordinate depends on one output axis, so the
-    # fused path's coordinates reduce to 1D vectors (the zero terms add only signed
-    # zeros, which ``_source_index`` maps to the same index).
-    separable = not small and all(
-        theta[row, column] == 0 for row in range(3) for column in range(3) if row != column
-    )
-    values = np.ascontiguousarray(image, dtype=np.float32).reshape(image.shape[0], -1)
-    channels = 1 if channel_argmax else image.shape[0]
-    output = np.empty((channels, depth, height, width), dtype=np.float32)
-    rows = max(1, _BLOCK_VOXELS // max(1, height * width))
-
-    def resample_block(start: int) -> None:
-        """Resample one disjoint block of output voxels."""
-        block = base_d[start : start + rows]
-        if separable:
-            parts = [
-                (
-                    fma(block[:, None], row[2], base_w[None, :] * row[0]),
-                    fma(1.0, row[3], base_h * row[1]),
-                )
-                for row in theta[:3]
-            ]
-            gx = parts[0][0][0] + parts[0][1][0]
-            gy = parts[1][0][0, 0] + parts[1][1]
-            gz = parts[2][0][:, 0] + parts[2][1][0]
-            sampled = _sample_separable(values, source_size, gx, gy, gz).astype(np.float32)
-            output[:, start : start + len(block)] = (
-                np.argmax(sampled, axis=0)[None] if channel_argmax else sampled
-            )
-            return
-        grid: list[DoubleArray] = []
-        for row in theta[:3]:
-            if small:
-                coordinate = (
-                    (base_w[None, None, :] * row[0] + base_h[None, :, None] * row[1])
-                    + block[:, None, None] * row[2]
-                ) + row[3]
-            else:
-                first = fma(block[:, None], row[2], base_w[None, :] * row[0])
-                second = fma(1.0, row[3], base_h * row[1])
-                coordinate = first[:, None, :] + second[None, :, None]
-            grid.append(np.broadcast_to(coordinate, (len(block), height, width)))
-        sampled = _sample(values, source_size, grid).astype(np.float32)
-        output[:, start : start + len(block)] = (
-            np.argmax(sampled, axis=0)[None] if channel_argmax else sampled
-        )
-
-    _each_block(range(0, depth, rows), resample_block)
-    return output
 
 
 def _each_block(starts: range, work: Callable[[int], None]) -> None:
@@ -365,7 +113,7 @@ def spatial_resample(
     """MONAI ``SpatialResample`` (bilinear, border, float64); returns float32 data and affine.
 
     ``channel_argmax`` returns float32 ``argmax`` labels ``(1, *spatial_size)`` of the
-    resampled float32 data instead, computed per block (see ``_affine_resample``).
+    resampled float32 data instead, computed per slab on Metal.
 
     ``image`` is ``(C, X, Y, Z)`` on the grid ``src_affine``; the result is sampled onto
     ``dst_affine`` with ``spatial_size`` voxels. The data is returned unresampled
@@ -374,20 +122,10 @@ def spatial_resample(
     These comparisons retain NumPy's default relative tolerance as well.
     """
 
-    in_size = tuple(int(value) for value in image.shape[1:])
-    src = np.array(src_affine, dtype=np.float64, copy=True)
-    dst = np.array(dst_affine, dtype=np.float64, copy=True)
-    xform = np.linalg.solve(src, dst)
-    same_size = np.allclose(np.asarray(spatial_size), np.asarray(in_size))
-    unchanged = (np.allclose(src, dst, atol=AFFINE_TOL) and same_size) or (
-        np.allclose(xform, np.eye(len(xform)), atol=AFFINE_TOL) and same_size
+    return bundle_resample(
+        image.astype(np.float32, copy=False), src_affine, dst_affine, spatial_size,
+        arithmetic="small-bmm", argmax=channel_argmax,
     )
-    if unchanged:
-        if channel_argmax:
-            return np.argmax(image.astype(np.float32), axis=0)[None].astype(np.float32), src
-        return image.astype(np.float32), src
-    resampled = _affine_resample(image, xform, spatial_size, channel_argmax=channel_argmax)
-    return resampled, _torch_mm(src, xform)
 
 
 # --- orientation --------------------------------------------------------------------
@@ -462,7 +200,7 @@ def preprocess(data: FloatArray, affine: DoubleArray) -> tuple[FloatArray, Geome
     original_shape = cast(tuple[int, int, int], tuple(int(value) for value in image.shape[1:]))
     image, oriented_affine = core_transforms.orient(image, original_affine, AXCODES)
     oriented_shape = cast(tuple[int, int, int], tuple(int(value) for value in image.shape[1:]))
-    image, network_affine = core_transforms.spacing(image, oriented_affine, PIXDIM)
+    image, network_affine = core_transforms.spacing(image, oriented_affine, PIXDIM, backend="metal")
     network_shape = cast(tuple[int, int, int], tuple(int(value) for value in image.shape[1:]))
     geometry = Geometry(
         original_affine=original_affine,
@@ -513,6 +251,17 @@ def _sleef_expf(values: FloatArray) -> FloatArray:
     return np.where(underflow, np.float32(0), u).astype(np.float32)
 
 
+def _source_softmax(block: FloatArray, scalar: bool) -> FloatArray:
+    """Evaluate a block with Torch's SIMD exponential or its scalar tail."""
+    shifted = block - block.max(axis=0)
+    exponent = (np.exp(shifted.astype(np.float64)).astype(np.float32)
+                if scalar else _sleef_expf(shifted))
+    total = exponent[0].copy()
+    for channel in exponent[1:]:
+        total += channel
+    return exponent / total
+
+
 def softmax(logits: FloatArray, *, out: FloatArray | None = None) -> FloatArray:
     """Torch's float32 CPU softmax over the channel axis (axis 0 of ``(C, X, Y, Z)``).
 
@@ -541,19 +290,8 @@ def softmax(logits: FloatArray, *, out: FloatArray | None = None) -> FloatArray:
         ):
             if begin >= end:
                 continue
-            block = flat[:, begin:end]
-            maximum = block[0]
-            for channel in block[1:]:
-                maximum = np.maximum(maximum, channel)
-            shifted = block - maximum
-            if scalar:  # C library expf, approximated by a correctly rounded exp
-                exponent = np.exp(shifted.astype(np.float64)).astype(np.float32)
-            else:
-                exponent = _sleef_expf(shifted)
-            total = np.float32(0) + exponent[0]
-            for channel in exponent[1:]:
-                total = total + channel
-            output[:, begin:end] = exponent / total
+            output[:, begin:end] = _source_softmax(flat[:, begin:end], scalar)
+
 
     _each_block(range(0, flat.shape[1], _BLOCK_VOXELS), softmax_block)
     return output.reshape(logits.shape)
@@ -575,6 +313,30 @@ def labels_from_probabilities(probabilities: FloatArray, geometry: Geometry) -> 
         geometry.oriented_shape,
         channel_argmax=True,
     )
+    return _source_orientation(labels, affine, geometry)
+
+
+def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
+    """Restore source-grid labels directly from network logits in depth slabs."""
+    size = int(np.prod(logits.shape[1:]))
+    vectorized = size - size % _VECTOR_LANES
+
+    def exact(values: FloatArray, offsets: NDArray[np.int64]) -> FloatArray:
+        probabilities = np.empty_like(values)
+        scalar = offsets >= vectorized
+        for use_scalar, selected in ((False, ~scalar), (True, scalar)):
+            if selected.any():
+                probabilities[:, selected] = _source_softmax(values[:, selected], use_scalar)
+        return probabilities
+
+    labels, affine = bundle_resample(
+        logits, geometry.network_affine, geometry.oriented_affine, geometry.oriented_shape,
+        arithmetic="small-bmm", argmax=True, softmax=exact,
+    )
+    return _source_orientation(labels, affine, geometry)
+
+
+def _source_orientation(labels: FloatArray, affine: DoubleArray, geometry: Geometry) -> FloatArray:
     axcodes = nib.orientations.aff2axcodes(geometry.original_affine)
     return _orientation(labels, affine, axcodes)[0][0]
 
