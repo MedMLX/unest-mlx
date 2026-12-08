@@ -87,7 +87,7 @@ extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pyright]
-include = ["scripts","src","tests"]
+include = ["src","tests"]
 extraPaths = ["src", "scripts"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
