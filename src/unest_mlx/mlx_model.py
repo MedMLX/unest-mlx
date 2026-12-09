@@ -34,6 +34,10 @@ type Precision = Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"]
 
 PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
 
+# Spatial edge from which a residual block is evaluated one convolution at a time:
+# the network's 96-cubed windows at full resolution.
+_STAGED_EDGE = 96
+
 
 class UNesT:
     """Inference-only UNesT network: float32 NCDHW windows in, float32 NCDHW logits out.
@@ -194,11 +198,18 @@ class UNesT:
         1x1x1 conv followed by instance norm.
         """
         is_fp16 = self.precision == "fast-fp16"
+        # A full-resolution block evaluates each convolution and its normalization
+        # before building the next, so their temporaries are not live together.
+        staged = int(x.shape[1]) >= _STAGED_EDGE
         c1_in = x if (not is_fp16 or int(x.shape[-1]) == 1) else x.astype(self.mx.float16)
         y = self._instance_norm(self._conv_ndhwc(c1_in, f"{prefix}.conv1.conv", padding=1))
         y = self.nn.leaky_relu(y, negative_slope=0.01)
+        if staged:
+            self.mx.eval(y)
         c2_in = y.astype(self.mx.float16) if is_fp16 else y
         y = self._instance_norm(self._conv_ndhwc(c2_in, f"{prefix}.conv2.conv", padding=1))
+        if staged:
+            self.mx.eval(y)
         if f"{prefix}.conv3.conv.weight" in self.weights:
             c3_in = x if (not is_fp16 or int(x.shape[-1]) == 1) else x.astype(self.mx.float16)
             x = self._instance_norm(self._conv_ndhwc(c3_in, f"{prefix}.conv3.conv", padding=0))
@@ -349,6 +360,9 @@ class UNesT:
         if x.ndim != 5 or tuple(x.shape[1:]) != (1, 96, 96, 96) or x.dtype != self.mx.float32:
             raise ValueError("UNesT expects float32 Bx1x96x96x96 windows")
         # Patch embedding takes 96^3 to 24^3; each transformer level keeps or halves that.
+        # Each stage is evaluated before the next is built: one lazy graph for the
+        # whole forward pass keeps every stage's temporaries alive together. The
+        # operations are unchanged, so the logits are too.
         x_ndhwc = to_ndhwc(x, self.mx)
         hidden = to_ncdhw(
             self._conv_ndhwc(x_ndhwc, "nestViT.patch_embed.proj", padding=0, stride=4),
@@ -357,6 +371,7 @@ class UNesT:
         skips = [hidden]
         for level in range(3):
             hidden = self.transformer_level(hidden, level)
+            self.mx.eval(hidden)
             skips.append(hidden)
         enc10_in = self._layer_norm(to_ndhwc(hidden, self.mx), "nestViT.norm")
         if self.precision == "fast-fp16":
@@ -367,6 +382,7 @@ class UNesT:
         # PReLU with the single shared slope stored in encoder10.adn.A.weight.
         hidden = self.mx.where(hidden >= 0, hidden, hidden * self.weights["encoder10.adn.A.weight"])
         hidden = self._instance_norm(hidden)
+        self.mx.eval(hidden)
         # Pop skips as encoders consume them, and keep encoder/decoder features in NDHWC
         # to eliminate layout roundtrips around convolutions and skip concatenations.
         s3 = skips.pop()
@@ -388,8 +404,10 @@ class UNesT:
             @ self._weight_for("encoder2.blocks.0.conv.weight", enc2_w_dtype)[:, :, 0, 0, 0]
         )
         del s0
+        self.mx.eval(enc4, enc3, enc2)
         enc1 = self._residual_ndhwc(x_ndhwc, "encoder1.layer")
         del x_ndhwc
+        self.mx.eval(enc1)
         encoders = [enc1, enc2, enc3, enc4, enc5]
         del enc1, enc2, enc3, enc4, enc5
         # Decoder stages 5..1 each upsample 2x and concatenate the skip, coarsest first,
@@ -400,7 +418,9 @@ class UNesT:
             if self.precision == "fast-fp16" and skip.dtype != self.mx.float16:
                 skip = skip.astype(self.mx.float16)
             joined = self.mx.concatenate([hidden, skip], axis=-1)
-            del skip
+            del skip, hidden
+            self.mx.eval(joined)
             hidden = self._residual_ndhwc(joined, f"decoder{stage}.conv_block")
             del joined
+            self.mx.eval(hidden)
         return to_ncdhw(self._conv_ndhwc(hidden, "out.conv.conv", padding=0), self.mx)

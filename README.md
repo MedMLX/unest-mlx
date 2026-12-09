@@ -22,7 +22,7 @@ Segment kidney cortex, medulla and collecting system in contrast-enhanced CT wit
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `unest` | 349 MB | 7.2 GB | 478×277×161 contrast CT |
+| `unest` | 349 MB | 4.0 GB | 512×512×99 contrast CT |
 
 ## Install
 

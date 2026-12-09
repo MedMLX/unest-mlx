@@ -36,6 +36,31 @@ All 190,502,400 stitched logits matched bit for bit in a separate HCC_063
 comparison. On a second CT, HCC_004, all 80,281,600 stitched logits and the
 compressed mask also matched on an M5 Max using checkpoint `dea2e46` for both runs.
 
+## Staged network evaluation
+
+The network evaluates each transformer level, encoder and decoder stage before
+building the next, releases the upsampled features and skip once they are
+concatenated, and evaluates each convolution of a full-resolution residual
+block separately. The operations are unchanged. On HCC_063, peak MLX allocation
+fell from **5.99 to 3.95 GB** and the full runner call took 26.5 s before and
+27.8 s after; the written masks matched byte for byte. Evaluating a batch stage
+by stage ends the overlap between its network call and the host accumulation of
+the previous batch.
+
+For one batch of four windows from the same scan, the logits matched bit for bit
+in every precision mode:
+
+| Precision | Peak MLX before → after (GB) | Batch time before → after (ms) |
+| --- | ---: | ---: |
+| `source-fp32` | 5.573 → 3.536 | 314 → 328 |
+| `fast-fp32` | 6.273 → 4.166 | 311 → 314 |
+| `tf32` | 6.273 → 4.166 | 297 → 312 |
+| `fast-fp16` | 4.727 → 3.977 | 218 → 224 |
+
+Measured on an Apple M5 Max with MLX 0.32.5. Each batch time is the best of
+three calls in one process, and each peak is the MLX allocator peak after a
+reset before the call.
+
 ## Separable resampling
 
 For axis-aligned grids in the fused affine path, the CPU resampler uses
