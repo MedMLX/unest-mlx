@@ -1,16 +1,18 @@
 <div align="center">
 
-# unest-mlx
+# UNesT
 
 Segment kidney cortex, medulla and collecting system in contrast-enhanced CT with UNesT and native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/unest-mlx)](https://pypi.org/project/unest-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/unest-mlx)](https://pypi.org/project/unest-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/unest-mlx?color=555555)](https://pypi.org/project/unest-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/unest-mlx?color=555555)](https://pypi.org/project/unest-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/unest-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unest-mlx/blob/v0.4.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/unest-mlx/blob/v0.4.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/unest-renal-ct-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/unest-renal-ct-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/unest-mlx/) · [Weights](https://huggingface.co/MedMLX/unest-renal-ct-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 <img src="https://raw.githubusercontent.com/MedMLX/unest-mlx/main/docs/showcase.png" alt="Contrast CT → kidney cortex, medulla and collecting system, with a detailed renal view." width="100%">
 
