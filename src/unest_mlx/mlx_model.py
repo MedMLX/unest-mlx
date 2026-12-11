@@ -20,8 +20,15 @@ from medmlx_core.typing import MlxRuntime, NeuralRuntime
 if TYPE_CHECKING:
     from mlx.core import array
 
+from medmlx_core.instance_norm import (
+    dual_instance_norm_add_act_ndhwc,
+    instance_norm_affine_ndhwc,
+    instance_norm_ndhwc,
+    instance_norm_ndhwc_eligible,
+)
 from medmlx_core.layout import conv3d_weight_to_mlx, to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import (
+    PackActivation,
     PackedWeightCache,
     nax_available,
     nax_conv3d,
@@ -37,6 +44,15 @@ PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "tf32", "fast-f
 # Spatial edge from which a residual block is evaluated one convolution at a time:
 # the network's 96-cubed windows at full resolution.
 _STAGED_EDGE = 96
+
+
+def _tf32_active() -> bool:
+    """Return whether this process's float32 products are TF32; MLX fixes it per process."""
+    try:
+        require_tf32()
+    except InvalidInputError:
+        return False
+    return True
 
 
 class UNesT:
@@ -60,7 +76,9 @@ class UNesT:
             direct Metal stem), ``"fast-fp32"`` (FP32 + exact split-FP16 M5 NAX
             convolutions), ``"tf32"`` (M5 TF32 matmuls + NAX convolutions), or
             ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, deconv, and transformer
-            matmuls with FP32 normalization, softmax, and output logits).
+            matmuls with FP32 normalization, softmax, and output logits). MLX fixes TF32
+            per process, so every precision except ``"tf32"`` raises ``InvalidInputError``
+            in a process that already runs TF32.
     """
 
     def __init__(
@@ -76,6 +94,12 @@ class UNesT:
         if precision == "tf32":
             request_tf32(True)
             require_tf32()
+        elif _tf32_active():
+            raise InvalidInputError(
+                f"precision={precision!r} needs full float32 products, but this process already "
+                "runs TF32 (an earlier precision='tf32' run or MLX_ENABLE_TF32=1); "
+                "start a new process"
+            )
         self.weights = weights
         self.mx = mx
         self.precision = precision
@@ -84,17 +108,8 @@ class UNesT:
         self._nax_cache = PackedWeightCache()
         self._fp16_weights: dict[str, array] = {}
         self._mlx_conv_weights: dict[tuple[str, object], array] = {}
-        self._fp16_deconv_weights: dict[str, array] = {}
+        self._deconv_weights: dict[tuple[str, object], array] = {}
         self._zero_biases: dict[tuple[int, object], array] = {}
-        self._compiled_instance_norm = (
-            mx.compile(self._instance_norm_impl) if precision != "source-fp32" else None
-        )
-
-    def _instance_norm_impl(self, x: array) -> array:
-        mean = self.mx.mean(x, axis=(1, 2, 3), keepdims=True)
-        centered = x - mean
-        variance = self.mx.mean(self.mx.square(centered), axis=(1, 2, 3), keepdims=True)
-        return centered * self.mx.rsqrt(variance + 1e-5)
 
     def _weight_for(self, key: str, dtype: object) -> array:
         weight = self.weights[key]
@@ -126,7 +141,34 @@ class UNesT:
             self._zero_biases[cache_key] = cached
         return cached
 
-    def _conv_ndhwc(self, x: array, prefix: str, *, padding: int, stride: int = 1) -> array:
+    def _nax_spec(self, x: array, prefix: str) -> tuple[int, int] | None:
+        mx = self.mx
+        if self.precision == "source-fp32" or not nax_available(mx):
+            return None
+        weight = self.weights[f"{prefix}.weight"]
+        if weight.ndim != 5 or tuple(int(s) for s in weight.shape[2:]) != (3, 3, 3):
+            return None
+        in_channels = int(weight.shape[1])
+        out_channels = int(weight.shape[0])
+        if x.dtype == mx.float32 and in_channels == 1:
+            return None
+        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        dtype_bits = 16 if x.dtype == mx.float16 else 32
+        if nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits):
+            return in_channels, out_channels
+        return None
+
+    def _conv_ndhwc(
+        self,
+        x: array,
+        prefix: str,
+        *,
+        padding: int,
+        stride: int = 1,
+        affine: array | None = None,
+        activation: PackActivation = "none",
+        leaky_slope: float = 0.01,
+    ) -> array:
         """Apply a named NDHWC convolution using specialized Metal kernels when beneficial."""
         mx = self.mx
         weight = self.weights[f"{prefix}.weight"]
@@ -143,17 +185,20 @@ class UNesT:
                 bias_key = f"{prefix}.bias"
                 bias = self._weight_for(bias_key, mx.float32) if bias_key in self.weights else None
                 return small_channel_conv3d(x, w_mlx, bias, layout="ndhwc", mx=mx)
-            spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
-            dtype_bits = 16 if x.dtype == mx.float16 else 32
-            if (
-                self.precision != "source-fp32"
-                and nax_available(mx)
-                and nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits)
-            ):
+            if self._nax_spec(x, prefix) is not None:
                 w_mlx = self._conv_weight_mlx(f"{prefix}.weight", x.dtype)
                 packed = self._nax_cache.get(w_mlx, layout="ndhwc", mx=mx)
                 bias = self._bias_for(prefix, out_channels, x.dtype)
-                return nax_conv3d(x, packed, bias, layout="ndhwc", mx=mx)
+                return nax_conv3d(
+                    x,
+                    packed,
+                    bias,
+                    layout="ndhwc",
+                    affine=affine,
+                    activation=activation,
+                    leaky_slope=leaky_slope,
+                    mx=mx,
+                )
 
         w_mlx = self._conv_weight_mlx(f"{prefix}.weight", x.dtype)
         out = mx.conv3d(x, w_mlx, stride=stride, padding=padding)
@@ -185,10 +230,13 @@ class UNesT:
         # Over (D, H, W) per sample and channel in NDHWC, with no learned scale or shift:
         # the released checkpoint has no instance-norm parameters.
         """Normalize each NDHWC sample and channel over its spatial dimensions in float32."""
+        if instance_norm_ndhwc_eligible(x):
+            return instance_norm_ndhwc(x, eps=1e-5, out_dtype=self.mx.float32, mx=self.mx)
         x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
-        if self._compiled_instance_norm is not None:
-            return self._compiled_instance_norm(x_fp32)
-        return self._instance_norm_impl(x_fp32)
+        mean = self.mx.mean(x_fp32, axis=(1, 2, 3), keepdims=True)
+        centered = x_fp32 - mean
+        variance = self.mx.mean(self.mx.square(centered), axis=(1, 2, 3), keepdims=True)
+        return centered * self.mx.rsqrt(variance + 1e-5)
 
     def _residual_ndhwc(self, x: array, prefix: str) -> array:
         """Conv-norm-leaky ReLU, conv-norm, add the skip, then leaky ReLU in NDHWC.
@@ -197,40 +245,90 @@ class UNesT:
         channel count, in which case the checkpoint carries ``conv3`` and the skip is a
         1x1x1 conv followed by instance norm.
         """
+        mx = self.mx
         is_fp16 = self.precision == "fast-fp16"
         # A full-resolution block evaluates each convolution and its normalization
         # before building the next, so their temporaries are not live together.
         staged = int(x.shape[1]) >= _STAGED_EDGE
-        c1_in = x if (not is_fp16 or int(x.shape[-1]) == 1) else x.astype(self.mx.float16)
-        y = self._instance_norm(self._conv_ndhwc(c1_in, f"{prefix}.conv1.conv", padding=1))
-        y = self.nn.leaky_relu(y, negative_slope=0.01)
+        c1_in = (
+            x
+            if (not is_fp16 or int(x.shape[-1]) == 1 or x.dtype == mx.float16)
+            else x.astype(mx.float16)
+        )
+        c1 = self._conv_ndhwc(c1_in, f"{prefix}.conv1.conv", padding=1)
+        c1_next = c1.astype(mx.float16) if (is_fp16 and c1.dtype != mx.float16) else c1
+        if (
+            instance_norm_ndhwc_eligible(c1)
+            and self._nax_spec(c1_next, f"{prefix}.conv2.conv") is not None
+        ):
+            aff1 = instance_norm_affine_ndhwc(c1, eps=1e-5, mx=mx)
+            if staged:
+                mx.eval(c1_next, aff1)
+            del c1
+            c2 = self._conv_ndhwc(
+                c1_next,
+                f"{prefix}.conv2.conv",
+                padding=1,
+                affine=aff1,
+                activation="leaky_relu",
+                leaky_slope=0.01,
+            )
+            del c1_next, aff1
+        else:
+            y = instance_norm_ndhwc(
+                c1,
+                eps=1e-5,
+                leaky_slope=0.01,
+                out_dtype=mx.float16 if is_fp16 else mx.float32,
+                mx=mx,
+            )
+            del c1
+            if staged:
+                mx.eval(y)
+            c2 = self._conv_ndhwc(y, f"{prefix}.conv2.conv", padding=1)
+            del y
         if staged:
-            self.mx.eval(y)
-        c2_in = y.astype(self.mx.float16) if is_fp16 else y
-        y = self._instance_norm(self._conv_ndhwc(c2_in, f"{prefix}.conv2.conv", padding=1))
-        if staged:
-            self.mx.eval(y)
-        if f"{prefix}.conv3.conv.weight" in self.weights:
-            c3_in = x if (not is_fp16 or int(x.shape[-1]) == 1) else x.astype(self.mx.float16)
-            x = self._instance_norm(self._conv_ndhwc(c3_in, f"{prefix}.conv3.conv", padding=0))
-        return self.nn.leaky_relu(y + x, negative_slope=0.01)
+            mx.eval(c2)
+        has_conv3 = f"{prefix}.conv3.conv.weight" in self.weights
+        if has_conv3:
+            c3_in = (
+                x
+                if (not is_fp16 or int(x.shape[-1]) == 1 or x.dtype == mx.float16)
+                else x.astype(mx.float16)
+            )
+            skip = self._conv_ndhwc(c3_in, f"{prefix}.conv3.conv", padding=0)
+        else:
+            skip = x
+        return dual_instance_norm_add_act_ndhwc(
+            c2,
+            skip,
+            normalize_x=has_conv3,
+            eps=1e-5,
+            leaky_slope=0.01,
+            out_dtype=mx.float32,
+            mx=mx,
+        )
 
     def _deconv_ndhwc(self, x: array, prefix: str) -> array:
         """Apply the learned 2x transposed convolution in NDHWC."""
         mx = self.mx
-        if self.precision == "fast-fp16":
-            w_proj = self._fp16_deconv_weights.get(prefix)
+        if self.precision != "source-fp32":
+            target_dtype = mx.float16 if self.precision == "fast-fp16" else mx.float32
+            cache_key = (prefix, target_dtype)
+            w_proj = self._deconv_weights.get(cache_key)
             if w_proj is None:
-                weight = self.weights[f"{prefix}.weight"].astype(mx.float16)
+                weight = self._weight_for(f"{prefix}.weight", target_dtype)
                 in_channels, out_channels = int(weight.shape[0]), int(weight.shape[1])
-                w_proj = mx.reshape(
-                    mx.transpose(weight, (0, 2, 3, 4, 1)), (in_channels, 8 * out_channels)
+                w_proj = mx.contiguous(
+                    mx.reshape(
+                        mx.transpose(weight, (0, 2, 3, 4, 1)), (in_channels, 8 * out_channels)
+                    )
                 )
-                self._fp16_deconv_weights[prefix] = w_proj
-            x16 = x if x.dtype == mx.float16 else x.astype(mx.float16)
-            batch, depth, height, width, _ = (int(dim) for dim in x16.shape)
+                self._deconv_weights[cache_key] = w_proj
+            x_in = x if x.dtype == target_dtype else x.astype(target_dtype)
+            batch, depth, height, width, _ = (int(dim) for dim in x_in.shape)
             out_channels = int(self.weights[f"{prefix}.weight"].shape[1])
-            projected = x16 @ w_proj
+            projected = x_in @ w_proj
             packed = mx.reshape(projected, (batch, depth, height, width, 2, 2, 2, out_channels))
             return mx.reshape(
                 mx.transpose(packed, (0, 1, 4, 2, 5, 3, 6, 7)),
