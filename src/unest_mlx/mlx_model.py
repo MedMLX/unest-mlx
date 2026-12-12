@@ -37,6 +37,8 @@ from medmlx_core.nax_conv import (
 from medmlx_core.small_channel_conv import small_channel_conv3d
 from medmlx_core.upsample import deconv2x_ncdhw
 
+from unest_mlx._decoder import decoder_conv
+
 type Precision = Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"]
 
 PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
@@ -309,6 +311,28 @@ class UNesT:
             mx=mx,
         )
 
+    def _split_decoder(self, features: array, skip: array) -> tuple[array, array] | None:
+        """Avoid the full-resolution 64-channel join for both decoder branches on M5."""
+        mx = self.mx
+        prefix = "decoder1.conv_block"
+        spatial = self.weights[f"{prefix}.conv1.conv.weight"]
+        shortcut = self.weights.get(f"{prefix}.conv3.conv.weight")
+        if not (
+            features.shape[1:] == (96, 96, 96, 32)
+            and skip.shape == features.shape
+            and spatial.shape == (32, 64, 3, 3, 3)
+            and shortcut is not None
+            and shortcut.shape == (32, 64, 1, 1, 1)
+            and f"{prefix}.conv1.conv.bias" not in self.weights
+            and f"{prefix}.conv3.conv.bias" not in self.weights
+            and features.dtype == skip.dtype == spatial.dtype == shortcut.dtype == mx.float32
+            and str(mx.device_info().get("architecture", "")).startswith("applegpu_g17")
+        ):
+            return None
+        first = decoder_conv(features, skip, spatial, mx)
+        residual = decoder_conv(features, skip, shortcut, mx)
+        return first, residual
+
     def _deconv_ndhwc(self, x: array, prefix: str) -> array:
         """Apply the learned 2x transposed convolution in NDHWC."""
         mx = self.mx
@@ -394,12 +418,12 @@ class UNesT:
                 y = y.astype(self.mx.float16)
             qkv = self._linear(y, f"{block}.attn.qkv")
             qkv = self.mx.reshape(qkv, (batch, blocks, 216, 3, heads, channels // heads))
+            # Split into views of the projection. Integer indexing gathers each
+            # transposed buffer separately before the attention products.
             if is_fp16:
                 qkv = self.mx.transpose(qkv, (3, 0, 1, 4, 2, 5))
-                head_dim = channels // heads
-                q = self.mx.reshape(qkv[0], (batch * blocks, heads, 216, head_dim))
-                k = self.mx.reshape(qkv[1], (batch * blocks, heads, 216, head_dim))
-                v = self.mx.reshape(qkv[2], (batch * blocks, heads, 216, head_dim))
+                shape = (batch * blocks, heads, 216, channels // heads)
+                q, k, v = (self.mx.reshape(part, shape) for part in self.mx.split(qkv, 3))
                 attended = self.mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
                 # The released graph merges heads with the head index varying fastest
                 # (head_dim, heads), not the usual (heads, head_dim); trained weights depend
@@ -409,7 +433,7 @@ class UNesT:
                 )
             else:
                 qkv = self.mx.transpose(qkv, (3, 0, 4, 1, 2, 5))
-                q, k, v = qkv[0], qkv[1], qkv[2]
+                q, k, v = (self.mx.squeeze(part, axis=0) for part in self.mx.split(qkv, 3))
                 # Keep the source matmul/scale/softmax arithmetic. Small block counts
                 # (levels 1 and 2) need no chunking or eval barriers; level 0 streams
                 # 8-block chunks asynchronously to bound score-matrix memory without
@@ -515,6 +539,26 @@ class UNesT:
             hidden = self._deconv_ndhwc(hidden, f"decoder{stage}.transp_conv.conv")
             if self.precision == "fast-fp16" and skip.dtype != self.mx.float16:
                 skip = skip.astype(self.mx.float16)
+            if stage == 1 and self.precision == "source-fp32":
+                result = self._split_decoder(hidden, skip)
+                if result is not None:
+                    # Both projections read the same two volumes. Drop the input
+                    # references before evaluating either normalization.
+                    first, residual = result
+                    del result, hidden, skip
+                    self.mx.eval(first, residual)
+                    normalized = instance_norm_ndhwc(first, leaky_slope=0.01, mx=self.mx)
+                    del first
+                    self.mx.eval(normalized)
+                    second = self._conv_ndhwc(
+                        normalized, "decoder1.conv_block.conv2.conv", padding=1
+                    )
+                    del normalized
+                    self.mx.eval(second)
+                    hidden = dual_instance_norm_add_act_ndhwc(second, residual, mx=self.mx)
+                    del second, residual
+                    self.mx.eval(hidden)
+                    continue
             joined = self.mx.concatenate([hidden, skip], axis=-1)
             del skip, hidden
             self.mx.eval(joined)

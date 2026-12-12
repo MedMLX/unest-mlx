@@ -26,9 +26,35 @@ from tests.fixture_cases import (
 )
 from tests.numerical import assert_upstream_close
 from unest_mlx import UNesT
+from unest_mlx._decoder import decoder_conv
 from unest_mlx._typing import FloatArray
 
 pytestmark = pytest.mark.mlx
+
+
+@pytest.mark.parametrize("kernel_size", [1, 3])
+def test_released_decoder_preserves_full_precision_products(
+    mx: MlxRuntime, kernel_size: int
+) -> None:
+    """Compare both decoder branches with the full channels-last join."""
+    if not str(mx.device_info().get("architecture", "")).startswith("applegpu_g17"):
+        pytest.skip("The split decoder uses M5 FP32 products")
+    rng = np.random.default_rng(147)
+    shape = (1, 96, 96, 96, 32)
+    features = mx.array(rng.standard_normal(shape, dtype=np.float32))
+    skip = mx.array(rng.standard_normal(shape, dtype=np.float32))
+    filters = mx.array(
+        rng.standard_normal((32, 64, kernel_size, kernel_size, kernel_size), dtype=np.float32)
+    )
+    weights = mx.transpose(filters, (0, 2, 3, 4, 1))
+    expected = mx.conv3d(
+        mx.concatenate([features, skip], axis=-1), weights, padding=kernel_size // 2
+    )
+    actual = decoder_conv(features, skip, filters, mx)
+    mx.eval(expected, actual)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32), strict=True
+    )
 
 
 @pytest.fixture(scope="module")
