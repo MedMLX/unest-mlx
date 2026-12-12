@@ -75,12 +75,38 @@ class UNesTPredictor:
             raise InvalidInputError(f"{self.network_label} input must be finite float32")
         from medmlx_core.sliding_window import sliding_window_inference
 
+        from unest_mlx.mlx_model import UNesT
+
+        # Only the frozen inference graph is known to be independent of call
+        # history. Coordinates index the host image exactly when no pad is needed.
+        # Keep at most one bundle batch of logits (54 MiB) for this call.
+        reuse = (
+            type(self.network) is UNesT
+            and self.sw_batch_size <= 4
+            and min(host.shape[2:]) >= 96
+        )
+        background: array | None = None
+
+        def predict(batch: array, coordinates: list[list[slice]]) -> array:
+            nonlocal background
+            if len(coordinates) != self.sw_batch_size:
+                return self.network(batch)
+            for coordinate in coordinates:
+                # Reject most CT windows cheaply, then check every bit (+0 only).
+                bits = host[tuple(coordinate)].view(np.uint32)
+                if bits[..., ::32, ::32, ::32].any() or bits.any():
+                    return self.network(batch)
+            if background is None:
+                background = self.network(batch)
+            return background
+
         try:
             output = sliding_window_inference(
                 cast(FloatArray, host),
                 roi_size=(96, 96, 96),
                 sw_batch_size=self.sw_batch_size,
-                predictor=self.network,
+                predictor=predict if reuse else self.network,
+                with_coord=reuse,
                 overlap=0.5,
                 accumulation="mlx",
                 overlap_prediction=True,

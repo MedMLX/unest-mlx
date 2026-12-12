@@ -56,6 +56,27 @@ def test_stand_in_matches_upstream_predictor_path_bitwise(
 
 
 @pytest.mark.mlx
+def test_repeated_background_and_sparse_window_match_uncached_logits(mx: MlxRuntime) -> None:
+    """Keep two blank batches, an off-center foreground voxel and a short tail exact."""
+    weights = predictor_weights(required_shapes(), 857)
+    network = UNesT({key: mx.array(value) for key, value in weights.items()}, mx=mx)
+    # Seven windows at stride 48. Only the last three can see nonzero input.
+    inputs = np.zeros((1, 1, 384, 96, 96), dtype=np.float32)
+    inputs[0, 0, 271, 41, 73] = 1.0
+    inputs[0, 0, -1, -1, -1] = 0.5
+    sizes: list[int] = []
+
+    def uncached(batch: array) -> array:
+        sizes.append(batch.shape[0])
+        return network(batch)
+
+    expected = UNesTPredictor(uncached, mx=mx, sw_batch_size=2)(inputs)
+    assert sizes == [2, 2, 2, 1]
+    actual = UNesTPredictor(network, mx=mx, sw_batch_size=2)(inputs)
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.mlx
 def test_full_unest_matches_upstream_predictor_path(mx: MlxRuntime) -> None:
     """Compare complete native UNesT prediction with the upstream volume."""
     with np.load(recording("unest_predictor_full_batch4")) as fixture:
