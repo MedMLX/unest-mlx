@@ -2,19 +2,21 @@
 
 # UNesT
 
-Segment kidney cortex, medulla and collecting system in contrast-enhanced CT with UNesT and native MLX.
+Segment the renal cortex, medulla and collecting system in contrast-enhanced CT scans.
 
-[![PyPI](https://img.shields.io/pypi/v/unest-mlx?color=555555)](https://pypi.org/project/unest-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/unest-mlx?color=555555)](https://pypi.org/project/unest-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/unest-mlx)](https://pypi.org/project/unest-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/unest-mlx)](https://pypi.org/project/unest-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/unest-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/unest-mlx/blob/v0.4.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unest-mlx/blob/v0.4.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/unest-renal-ct-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/unest-renal-ct-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
+
+<a href="https://medmlx.org/models/unest-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/unest-mlx/main/docs/showcase.png" alt="Contrast CT → kidney cortex, medulla and collecting system, with a detailed renal view." width="100%"></a>
+
+<sub>CT views from [AMOS22](https://doi.org/10.5281/zenodo.7262581), shared under CC BY-SA 4.0.</sub>
 
 [Model guide](https://medmlx.org/models/unest-mlx/) · [Weights](https://huggingface.co/MedMLX/unest-renal-ct-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
-
-<img src="https://raw.githubusercontent.com/MedMLX/unest-mlx/main/docs/showcase.png" alt="Contrast CT → kidney cortex, medulla and collecting system, with a detailed renal view." width="100%">
 
 </div>
 
@@ -56,10 +58,10 @@ downloads them ahead of time. For local weights, pass the folder containing
 | `weights_path` | Optional folder containing `unest.safetensors` |
 | `overwrite` | `False` by default, which refuses to replace an existing mask |
 | `sw_batch_size` | Windows per network call, 4 by default; fewer lower peak memory |
+| `precision` | `source-fp32` (default, exact source parity), `fast-fp32`, `tf32` (Apple M5 or newer), or `fast-fp16` |
 
-- **Input:** arterial or portal-venous contrast-enhanced CT. On the non-contrast scans
-  we tried, the kidneys were missed. Meter and micron spatial units are converted to
-  millimeters; unspecified is taken as millimeters.
+- **Input:** arterial or portal-venous contrast-enhanced CT. Meter and micron spatial
+  units are converted to millimeters; unspecified is taken as millimeters.
 - **Mask:** float32 labels on the input grid as the reader interprets its header:
 
   | Label | Structure |
@@ -75,6 +77,13 @@ downloads them ahead of time. For local weights, pass the folder containing
 - **Errors:** invalid inputs raise `InvalidInputError`; missing or mismatched weights
   raise `AssetNotReadyError` with the download location.
 
+### Limits
+
+| Limit | Detail |
+| :--- | :--- |
+| Contrast phase | Arterial or portal-venous only; on the non-contrast scans we tried, the kidneys were missed |
+| Precision | `tf32` is a process-wide setting; start a new process to change between `tf32` and any other `precision` |
+
 ### Python API
 
 ```python
@@ -84,7 +93,9 @@ from unest_mlx import UNesT, UNesTPredictor, validate_weights
 
 loaded = mx.load("unest.safetensors")
 weights = validate_weights({key: np.array(value) for key, value in loaded.items()})
-network = UNesT({key: mx.array(value) for key, value in weights.items()}, mx=mx)
+network = UNesT(
+    {key: mx.array(value) for key, value in weights.items()}, mx=mx, precision="source-fp32"
+)
 predictor = UNesTPredictor(network, mx=mx)
 
 volume = np.zeros((1, 1, 96, 96, 96), dtype=np.float32)  # preprocessed CT, Bx1xDxHxW

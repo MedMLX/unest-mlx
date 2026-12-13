@@ -52,6 +52,10 @@ MODEL = {
         "volume with the MONAI renalStructures_UNEST_segmentation 0.2.7 bundle."
     ),
     "labels": {str(label["value"]): label["name"] for label in LABELS},
+    "example_arguments": {
+        "image_path": "abdomen_ct.nii.gz",
+        "output_dir": "unest_out",
+    },
 }
 # configs/inference.json: SlidingWindowInferer(roi_size=[96, 96, 96], sw_batch_size=4,
 # overlap=0.5). The roi size and overlap are fixed in UNesTPredictor.

@@ -182,3 +182,19 @@ def test_run_rejects_invalid_precision_and_cli_exposes_option(
     add_options(parser, medmlx.run)
     action = next(item for item in parser._actions if item.dest == "precision")
     assert tuple(action.choices or ()) == ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
+
+
+@pytest.mark.parametrize("precision", ["source-fp32", "fast-fp32", "fast-fp16"])
+def test_full_float32_precisions_refuse_a_tf32_process(
+    monkeypatch: pytest.MonkeyPatch, precision: str
+) -> None:
+    """A process already on TF32 cannot build a network that reports full float32."""
+    from typing import Literal
+
+    from unest_mlx import mlx_model
+
+    monkeypatch.setattr(mlx_model, "require_tf32", lambda: None)
+    with pytest.raises(InvalidInputError, match="new process"):
+        mlx_model.UNesT(
+            {}, mx=cast(MlxRuntime, object()), precision=cast(Literal["source-fp32"], precision)
+        )
