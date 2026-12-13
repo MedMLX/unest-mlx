@@ -44,6 +44,12 @@ MODEL = {
     "id": "unest",
     "label": "Renal structures UNesT segmentation",
     "task": "segmentation",
+    "input_requirements": [
+        {"images": {"image_path": {
+            "modality": "CT", "contrast": "enhanced", "phase": phase, "units": "HU",
+        }}}
+        for phase in ("arterial", "portal_venous")
+    ],
     "run": "unest_mlx.medmlx:run",
     # Measured MLX peak for a 512x512x99 contrast CT; larger inputs need more.
     "peak_memory_gb": 4.0,
