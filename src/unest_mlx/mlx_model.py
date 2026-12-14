@@ -291,20 +291,27 @@ class UNesT:
             del y
         if staged:
             mx.eval(c2)
-        has_conv3 = f"{prefix}.conv3.conv.weight" in self.weights
-        if has_conv3:
+        projection = self.weights.get(f"{prefix}.conv3.conv.weight")
+        if projection is None:
+            skip = x
+        elif (
+            self.precision in ("source-fp32", "fast-fp32") and x.shape[-1] == 1
+            and projection.shape[1:] == (1, 1, 1, 1)
+            and f"{prefix}.conv3.conv.bias" not in self.weights
+        ):
+            # Each stem shortcut channel needs just one full-precision product per voxel.
+            skip = x * mx.reshape(projection, (-1,))
+        else:
             c3_in = (
                 x
                 if (not is_fp16 or int(x.shape[-1]) == 1 or x.dtype == mx.float16)
                 else x.astype(mx.float16)
             )
             skip = self._conv_ndhwc(c3_in, f"{prefix}.conv3.conv", padding=0)
-        else:
-            skip = x
         return dual_instance_norm_add_act_ndhwc(
             c2,
             skip,
-            normalize_x=has_conv3,
+            normalize_x=projection is not None,
             eps=1e-5,
             leaky_slope=0.01,
             out_dtype=mx.float32,
