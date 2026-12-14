@@ -180,8 +180,11 @@ def test_run_rejects_invalid_precision_and_cli_exposes_option(
         )
     parser = argparse.ArgumentParser()
     add_options(parser, medmlx.run)
-    action = next(item for item in parser._actions if item.dest == "precision")
-    assert tuple(action.choices or ()) == ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
+    base = ["--image-path", str(source), "--output-dir", str(tmp_path / "out")]
+    for choice in ("source-fp32", "fast-fp32", "tf32", "fast-fp16"):
+        assert parser.parse_args([*base, "--precision", choice]).precision == choice
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--precision", "bad"])
 
 
 @pytest.mark.parametrize("precision", ["source-fp32", "fast-fp32", "fast-fp16"])
