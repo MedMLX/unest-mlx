@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from unest_mlx.mlx_weights import required_shapes as required_shapes
     from unest_mlx.mlx_weights import validate_weights as validate_weights
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 _EXPORTS = {
     "load_model": "unest_mlx.medmlx",
