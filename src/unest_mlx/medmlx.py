@@ -29,7 +29,6 @@ from medmlx_core.volumes import read_monai_volume, write_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
 from unest_mlx._typing import DoubleArray, FloatArray, Label, NativeNetwork, RunResult
-from unest_mlx.mlx_predictor import apply_cache_limit
 
 if TYPE_CHECKING:
     from unest_mlx.transforms import Geometry
@@ -135,13 +134,10 @@ def run(
     source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
     _check_precision(precision)
     mx = import_mlx() if weights_path is None else None
-    if mx is not None:
-        apply_cache_limit(mx)
     weights = weights_file("unest", weights_path, "unest.safetensors")
     reader_affine, network_input, geometry = _read(source)
     if mx is None:
         mx = import_mlx()
-        apply_cache_limit(mx)
     # The one-shot run builds the network after preprocessing, as before.
     network = _load_network(weights, mx=mx, precision=precision)
     return _segment(
@@ -170,7 +166,6 @@ class UNesTModel:
         """Admit and load the checkpoint, raising like :func:`run`."""
         _check_precision(precision)
         mx = import_mlx()
-        apply_cache_limit(mx)
         weights = weights_file("unest", weights_path, "unest.safetensors")
         self._mx = mx
         self._precision = precision
