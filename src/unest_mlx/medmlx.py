@@ -143,7 +143,7 @@ def run(
     reader_affine = volume.affine
     if precision == "tf32":
         request_tf32(True)
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     network_input, geometry = transforms.preprocess(volume.data, reader_affine)
     del volume
     from unest_mlx.mlx_predictor import UNesTPredictor
