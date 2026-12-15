@@ -49,6 +49,17 @@ Weights download from `MedMLX/unest-renal-ct-mlx` on first use; `medmlx setup un
 downloads them ahead of time. For local weights, pass the folder containing
 `unest.safetensors` as `weights_path`.
 
+To segment several CTs with one loaded network, use `load_model`. It takes
+`weights_path` and `precision`; each `model.run` call takes the other arguments of `run`:
+
+```python
+from unest_mlx import load_model
+
+with load_model() as model:
+    for case in ["case1", "case2"]:
+        model.run(image_path=f"{case}.nii.gz", output_dir=f"out/{case}")
+```
+
 ### Inputs and outputs
 
 | Argument | Meaning |

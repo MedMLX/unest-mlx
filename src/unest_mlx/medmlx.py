@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 from medmlx_core import request_tf32
@@ -28,7 +28,10 @@ from medmlx_core.typing import MlxRuntime
 from medmlx_core.volumes import read_monai_volume, write_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
-from unest_mlx._typing import Label, NativeNetwork, RunResult
+from unest_mlx._typing import DoubleArray, FloatArray, Label, NativeNetwork, RunResult
+
+if TYPE_CHECKING:
+    from unest_mlx.transforms import Geometry
 
 OUTPUT_NAME = "mask.nii.gz"
 _PRECISIONS = ("source-fp32", "fast-fp32", "tf32", "fast-fp16")
@@ -51,6 +54,7 @@ MODEL: ModelDeclaration = {
         for phase in ("arterial", "portal_venous")
     ],
     "run": "unest_mlx.medmlx:run",
+    "cohort": "unest_mlx.medmlx:load_model",
     # Measured MLX peak for a 512x512x99 contrast CT; larger inputs need more.
     "peak_memory_gb": 4.0,
     "summary": (
@@ -83,7 +87,8 @@ def run(
     (bilinear), clip -175 to 250 HU and scale to 0-1. Windows of 96x96x96 voxels with 0.5
     overlap are run through the network, softmaxed, resampled back to the input grid and
     reduced with argmax. The model targets contrast-enhanced CT (arterial or portal venous
-    phase) and has failed on non-contrast scans.
+    phase) and has failed on non-contrast scans. To segment several CTs with one loaded
+    network, use :func:`load_model`.
 
     Args:
         image_path: 3D CT NIfTI (``.nii`` or ``.nii.gz``) in Hounsfield units, with
@@ -126,31 +131,157 @@ def run(
 
     started = time.perf_counter()
     # Check every argument before downloading weights or loading MLX.
+    source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
+    _check_precision(precision)
+    mx = import_mlx() if weights_path is None else None
+    weights = weights_file("unest", weights_path, "unest.safetensors")
+    reader_affine, network_input, geometry = _read(source)
+    if mx is None:
+        mx = import_mlx()
+    # The one-shot run builds the network after preprocessing, as before.
+    network = _load_network(weights, mx=mx, precision=precision)
+    return _segment(
+        network, mx, network_input, geometry, reader_affine, mask_path,
+        sw_batch_size=sw_batch_size, precision=precision,
+        revision=weights_revision(weights.parent), started=started,
+    )
+
+
+class UNesTModel:
+    """One loaded UNesT network reused for serial CT volumes until :meth:`close`.
+
+    Weight admission and network construction happen once, for one ``precision``;
+    each :meth:`run` call then has the one-shot :func:`run` contract for one CT.
+    The model owns only the network: volumes, logits and masks belong to each call,
+    and MLX's buffer cache is cleared after each call. ``weights_revision`` is read
+    at loading.
+    """
+
+    def __init__(
+        self,
+        *,
+        weights_path: str | os.PathLike[str] | None = None,
+        precision: Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"] = "source-fp32",
+    ) -> None:
+        """Admit and load the checkpoint, raising like :func:`run`."""
+        _check_precision(precision)
+        mx = import_mlx()
+        weights = weights_file("unest", weights_path, "unest.safetensors")
+        self._mx = mx
+        self._precision = precision
+        self._revision = weights_revision(weights.parent)
+        self._network: NativeNetwork | None = _load_network(weights, mx=mx, precision=precision)
+
+    def run(
+        self,
+        *,
+        image_path: str | os.PathLike[str],
+        output_dir: str | os.PathLike[str],
+        overwrite: bool = False,
+        sw_batch_size: int = SW_BATCH_SIZE,
+    ) -> RunResult:
+        """Segment one CT with the loaded network; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        network = self._network
+        if network is None:
+            raise RuntimeError("UNesT model is closed")
+        started = time.perf_counter()
+        source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
+        try:
+            reader_affine, network_input, geometry = _read(source)
+            return _segment(
+                network, self._mx, network_input, geometry, reader_affine, mask_path,
+                sw_batch_size=sw_batch_size, precision=self._precision,
+                revision=self._revision, started=started,
+            )
+        finally:
+            # Return this case's freed buffers so the next case starts from the
+            # resident weights alone, as a one-shot run in a new process would.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> UNesTModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: str | os.PathLike[str] | None = None,
+    precision: Literal["source-fp32", "fast-fp32", "tf32", "fast-fp16"] = "source-fp32",
+) -> UNesTModel:
+    """Load UNesT once to segment several CT volumes, or for a MedMLX cohort.
+
+    ``weights_path`` and ``precision`` have their meaning in :func:`run`. Close the
+    returned model, or use it as a context manager, to release it.
+    """
+    return UNesTModel(weights_path=weights_path, precision=precision)
+
+
+def _targets(
+    image_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+    overwrite: bool,
+    sw_batch_size: int,
+) -> tuple[Path, Path]:
+    """Return the CT and mask paths after the preflight input and output checks."""
     source = input_file("image_path", image_path).absolute()
     if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     if type(sw_batch_size) is not int or sw_batch_size <= 0:
         raise InvalidInputError("sw_batch_size must be a positive integer")
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     mask_path = output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[source]
     )["mask"]
+    return source, mask_path
+
+
+def _check_precision(precision: str) -> None:
+    """Reject an unknown precision and switch the process to TF32 when it is requested."""
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     if precision == "tf32":
         request_tf32(True)
-    mx = import_mlx() if weights_path is None else None
-    weights = weights_file("unest", weights_path, "unest.safetensors")
+
+
+def _read(source: Path) -> tuple[DoubleArray, FloatArray, Geometry]:
+    """Read the CT and return its reader affine, network input and resampling geometry."""
     from unest_mlx import transforms
 
     volume = read_monai_volume(source)
     reader_affine = volume.affine
-    if mx is None:
-        mx = import_mlx()
     network_input, geometry = transforms.preprocess(volume.data, reader_affine)
-    del volume
+    return reader_affine, network_input, geometry
+
+
+def _segment(
+    network: NativeNetwork,
+    mx: MlxRuntime,
+    network_input: FloatArray,
+    geometry: Geometry,
+    reader_affine: DoubleArray,
+    mask_path: Path,
+    *,
+    sw_batch_size: int,
+    precision: str,
+    revision: str | None,
+    started: float,
+) -> RunResult:
+    """Run the sliding window over one preprocessed CT, then write and describe its mask."""
+    from unest_mlx import transforms
     from unest_mlx.mlx_predictor import UNesTPredictor
 
-    network = _load_network(weights, mx=mx, precision=precision)
     predictor = UNesTPredictor(network, mx=mx, sw_batch_size=sw_batch_size)
     try:
         logits = predictor(network_input[None])
@@ -183,7 +314,7 @@ def run(
             )
         },
         "details": {
-            "weights_revision": weights_revision(weights.parent),
+            "weights_revision": revision,
             "labels": [cast(Label, dict(label)) for label in LABELS],
             "voxel_counts": {
                 str(label["name"]): int(counts[label["value"]])

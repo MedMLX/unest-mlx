@@ -59,6 +59,40 @@ def test_run_matches_upstream_pipeline_bitwise(
 
 
 @pytest.mark.mlx
+def test_loaded_model_matches_one_shot_runs(
+    tmp_path: Path, mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loaded network reproduces one-shot masks for two different CTs, then rejects reuse."""
+    weights = runner_weights(mlx_weights.required_shapes())
+    checkpoint = tmp_path / "weights" / "unest.safetensors"
+    checkpoint.parent.mkdir()
+    mx.save_safetensors(str(checkpoint), {key: mx.array(value) for key, value in weights.items()})
+    shapes = {key: value.shape for key, value in weights.items()}
+    monkeypatch.setattr(mlx_weights, "required_shapes", lambda: dict(shapes))
+    first = tmp_path / "ct_crop.nii.gz"
+    write_ct_crop(first)
+    source = nib.load(first)
+    second = tmp_path / "ct_flipped.nii.gz"
+    nib.save(nib.Nifti1Image(np.asanyarray(source.dataobj)[::-1].copy(), source.affine), second)
+    images = (first, second)
+    with medmlx.load_model(weights_path=checkpoint.parent) as model:
+        loaded = [
+            model.run(image_path=image, output_dir=tmp_path / f"loaded{index}", sw_batch_size=1)
+            for index, image in enumerate(images)
+        ]
+    with pytest.raises(RuntimeError):
+        model.run(image_path=first, output_dir=tmp_path / "closed")
+    for index, (image, result) in enumerate(zip(images, loaded, strict=True)):
+        single = medmlx.run(
+            image_path=image, weights_path=checkpoint.parent,
+            output_dir=tmp_path / f"single{index}", sw_batch_size=1,
+        )
+        assert Path(result["outputs"]["mask"]).read_bytes() == Path(
+            single["outputs"]["mask"]
+        ).read_bytes()
+
+
+@pytest.mark.mlx
 @pytest.mark.parametrize(("unit", "scale"), [("meter", 1e-3), ("micron", 1e3)])
 def test_run_converts_meter_and_micron_headers_to_millimeters(
     tmp_path: Path, mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch, unit: str, scale: float,
