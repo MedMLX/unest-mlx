@@ -19,6 +19,7 @@ from typing import Literal, cast
 
 import numpy as np
 from medmlx_core import request_tf32
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -40,7 +41,7 @@ LABELS: tuple[Label, ...] = (
     {"value": 3, "name": "pelvicalyceal system"},
 )
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "unest",
     "label": "Renal structures UNesT segmentation",
     "task": "segmentation",
