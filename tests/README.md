@@ -10,7 +10,7 @@ outside Git using MONAI 1.6.0, Torch
 2.13.0, and the model-zoo revision recorded in `fixtures/upstream.json`:
 
 ```sh
-python -m tests.record_transform_reference --model-zoo "$MONAI_MODEL_ZOO" \
+PYTHONPATH=. python scripts/record_transform_reference.py --model-zoo "$MONAI_MODEL_ZOO" \
   --output-dir "${MEDMLX_TEST_REFERENCES:-work/real-reference}"
 ```
 

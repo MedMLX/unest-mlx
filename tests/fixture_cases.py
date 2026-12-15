@@ -21,18 +21,22 @@ if TYPE_CHECKING:
     from mlx.core import array
 
 import numpy as np
+import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def ct_path() -> Path:
-    """Return the configured HCC-TACE CT path."""
+    """Return the configured HCC-TACE CT path, skipping tests when absent."""
     default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-    return Path(os.environ.get("MEDMLX_TEST_CT", str(default)))
+    path = Path(os.environ.get("MEDMLX_TEST_CT", str(default))).expanduser()
+    if not path.is_file():
+        pytest.skip(f"Missing external test CT (set MEDMLX_TEST_CT): {path}")
+    return path
 
 
 def recording(name: str) -> Path:
-    """Return the recorded fixture path or report that it is missing."""
+    """Return the recorded fixture path or skip when an external reference is absent."""
     if name.startswith(("runner_", "unest_window_", "unest_predictor_")):
         default = Path(__file__).resolve().parents[1] / "work" / "real-reference"
         directory = os.environ.get("MEDMLX_TEST_REFERENCES", str(default))
@@ -40,9 +44,7 @@ def recording(name: str) -> Path:
     else:
         path = FIXTURES / f"{name}.npz"
     if not path.is_file():
-        raise FileNotFoundError(
-            f"Missing upstream fixture {path}"
-        )
+        pytest.skip(f"Missing upstream fixture (set MEDMLX_TEST_REFERENCES): {path}")
     return path
 
 

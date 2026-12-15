@@ -85,10 +85,13 @@ def _kernel(mx: MlxRuntime) -> MetalKernel:
     )
 
 
-def decoder_conv(features: array, skip: array, weight: array, mx: MlxRuntime) -> array:
+def decoder_conv(
+    features: array, skip: array, weight: array, mx: MlxRuntime, *, transposed: bool = False
+) -> array:
     """Convolve the final pair of NDHWC features without concatenating them."""
+    weights = weight if transposed else mx.transpose(weight, (2, 3, 4, 1, 0))
     return _kernel(mx)(
-        inputs=[features, skip, mx.transpose(weight, (2, 3, 4, 1, 0))],
+        inputs=[features, skip, weights],
         template=[("TAPS", weight.shape[2] ** 3)],
         grid=(64, 96**3 // 32, features.shape[0]),
         threadgroup=(64, 1, 1),

@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.nax_conv import nax_available
+from medmlx_core.runtime import apple_gpu_generation
 from medmlx_core.typing import MlxRuntime
 
 from tests._contracts import LevelMetadata, WindowMetadata
@@ -37,7 +38,7 @@ def test_released_decoder_preserves_full_precision_products(
     mx: MlxRuntime, kernel_size: int
 ) -> None:
     """Compare both decoder branches with the full channels-last join."""
-    if not str(mx.device_info().get("architecture", "")).startswith("applegpu_g17"):
+    if (apple_gpu_generation(mx) or 0) < 17:
         pytest.skip("The split decoder uses M5 FP32 products")
     rng = np.random.default_rng(147)
     shape = (1, 96, 96, 96, 32)

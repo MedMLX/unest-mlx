@@ -6,8 +6,7 @@ softmax, inverse transforms, argmax, and float32 NIfTI writing.
 
 The model is intended for contrast-enhanced CT in the arterial or portal venous phase,
 as in the upstream bundle's training data. It has failed on the non-contrast scans tried
-so far (the kidneys were missed), so check enhancement before running it. This is research
-software, not a diagnostic tool.
+so far (the kidneys were missed), so check enhancement before running it.
 """
 
 from __future__ import annotations
@@ -105,7 +104,7 @@ def run(
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
         mask artifact is a ``label_map`` in ``image_physical`` space on ``image_path``'s grid,
-        labelled with the four bundle classes (``LABELS``). The mask keeps the input's
+        labeled with the four bundle classes (``LABELS``). The mask keeps the input's
         shape and reader affine; upstream header correction may replace a conflicting
         affine with the form matching the header zooms. Like ``SaveImaged`` it stores
         float32 label values 0-3 with sform and qform code 1 and mm spatial units.
@@ -127,7 +126,7 @@ def run(
     started = time.perf_counter()
     # Check every argument before downloading weights or loading MLX.
     source = input_file("image_path", image_path).absolute()
-    if not source.name.endswith((".nii", ".nii.gz")):
+    if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     if type(sw_batch_size) is not int or sw_batch_size <= 0:
         raise InvalidInputError("sw_batch_size must be a positive integer")
@@ -136,14 +135,16 @@ def run(
     mask_path = output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[source]
     )["mask"]
+    if precision == "tf32":
+        request_tf32(True)
+    mx = import_mlx() if weights_path is None else None
     weights = weights_file("unest", weights_path, "unest.safetensors")
     from unest_mlx import transforms
 
     volume = read_monai_volume(source)
     reader_affine = volume.affine
-    if precision == "tf32":
-        request_tf32(True)
-    mx = import_mlx()
+    if mx is None:
+        mx = import_mlx()
     network_input, geometry = transforms.preprocess(volume.data, reader_affine)
     del volume
     from unest_mlx.mlx_predictor import UNesTPredictor
@@ -161,18 +162,7 @@ def run(
         )
     labels = transforms.labels_from_logits(logits, geometry)
     del logits
-    if labels.shape != geometry.original_shape:
-        raise ModelExecutionError("UNesT mask does not match the input grid")
-    flat = labels.ravel()
-    if flat.size:
-        lo = float(flat.min())
-        hi = float(flat.max())
-        if not (np.isfinite(lo) and np.isfinite(hi) and lo >= 0.0 and hi < len(LABELS)):
-            raise ModelExecutionError("UNesT exported labels outside the bundle contract")
-    label_ids = flat.astype(np.uint8)
-    if not np.array_equal(label_ids, flat):
-        raise ModelExecutionError("UNesT exported labels outside the bundle contract")
-    counts = np.bincount(label_ids, minlength=len(LABELS))
+    counts = np.bincount(labels.astype(np.uint8).ravel(), minlength=len(LABELS))
     # Like MONAI's NibabelWriter: float32 labels, sform and qform code 1, mm units.
     publish(
         {

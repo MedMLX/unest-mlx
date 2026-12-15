@@ -75,13 +75,13 @@ MLX 0.32.4, and NumPy 2.5.4. The baseline was `24228e8`. Both variants used
 the released `unest.safetensors` file at revision `42ac739`, with batches of
 four 96³ windows and 50% overlap.
 
-Perfkit 0.3.0.dev0 ran six counted rounds per scan, rotating four variants with
-partially balanced order. Each variant had a cache-priming call before its
-first counted call. Each counted call ran in a fresh process from NIfTI
-loading through mask publication, including checkpoint loading. The table
-gives medians for the baseline and separable resampler. MLX peak comes from its
-allocator, and process footprint comes from macOS `time -l`. The 96.9% paired
-intervals are ratios of candidate to baseline elapsed time.
+Six counted rounds ran per scan, rotating four variants with partially balanced
+order. Each variant had a cache-priming call before its first counted call.
+Each counted call ran in a fresh process from NIfTI loading through mask
+publication, including checkpoint loading. The table gives medians for the
+baseline and separable resampler. MLX peak comes from its allocator, and process
+footprint comes from macOS `time -l`. The 96.9% paired intervals are ratios of
+candidate to baseline elapsed time.
 
 | HCC-TACE-Seg input | Source grid | Inference grid | Elapsed (s) | Paired time ratio | Peak MLX (GiB) | Peak process footprint (GiB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -89,7 +89,7 @@ intervals are ratios of candidate to baseline elapsed time.
 | HCC_063 | 512×512×99 | 440×440×246 | 84.22 → 82.66 | 0.945–0.985 | 6.72 → 6.72 | 14.51 → 14.20 |
 | HCC_004 oblique copy | 512×512×79 | 328×320×196 | 31.49 → 31.48 | 0.965–1.022 | 6.72 → 6.72 | 13.08 → 13.07 |
 
-The end-to-end time intervals reach Perfkit's 2% minimum-effect band. In
+The end-to-end time intervals fall within the 2% minimum-effect band. In
 separate paired calls on HCC_004, median warm preprocessing fell from 587 to
 293 ms (0.477–0.517), and mask restoration fell from 884 to 367 ms
 (0.411–0.419). Each stage sample used two measured calls after a cold call.
@@ -157,10 +157,10 @@ by a further 0.59 and 0.58 GiB from the end of inference.
 
 ### Paired cap sweep
 
-Perfkit 0.3.0.dev0 rotated the six variants separately for each scan, with a
-fresh-process warmup per variant and six counted rounds. Each invocation ran
-the public runner from image and checkpoint loading through mask publication.
-The full-run measurement also includes Python startup.
+Six counted rounds rotated the six variants separately for each scan, with a
+fresh-process warmup per variant. Each invocation ran the public runner from
+image and checkpoint loading through mask publication. The full-run measurement
+also includes Python startup.
 The trial changed the cache limit only while the predictor ran sliding-window
 inference. Full-run time and peak footprint came from macOS `time -l`, and
 inference time spans the predictor through host stitching. The table reports

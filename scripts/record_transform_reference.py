@@ -12,26 +12,16 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from importlib import import_module, metadata
 from pathlib import Path
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
 from medmlx_core.typing import HostArray
 
-from tests._contracts import NiftiIo
-from tests.fixture_cases import (
-    HEADER_CASES,
-    RUNNER_CASES,
-    predictor_input,
-    predictor_weights,
-    runner_weights,
-    small_weights,
-    window_input,
-    write_ct_crop,
-    write_header_case,
-    write_runner_case,
-)
 from unest_mlx.mlx_weights import required_shapes
+
+if TYPE_CHECKING:
+    from tests._contracts import NiftiIo
 
 REVISION = "55fc1da849a70ed35d2900561429c042a86d65de"
 type Payload = dict[str, HostArray]
@@ -170,6 +160,8 @@ def record_runner(
     torch: TorchRuntime, nib: NiftiIo, revision: str,
 ) -> None:
     """Run the reduced upstream network and bundle on a two-window CT crop."""
+    from tests.fixture_cases import runner_weights, write_ct_crop
+
     model = reduced_model(bundle)
     shapes = required_shapes()
     weights = runner_weights(shapes)
@@ -218,7 +210,8 @@ def record_runner(
             "source": "configs/inference.json and reduced scripts/networks/unest.py graph",
         }
         cast(ArchiveWriter, np.savez_compressed)(
-            output / "runner_end_to_end.npz", metadata=np.array(json.dumps(info)),
+            output / "runner_end_to_end.npz",
+            metadata=np.array(json.dumps(info, allow_nan=False)),
             input_data=np.asanyarray(original.dataobj), input_affine=original.affine,
             saved=np.asanyarray(saved.dataobj), saved_affine=saved.affine,
             saved_codes=np.array([int(saved.header[key]) for key in ("qform_code", "sform_code")]),
@@ -231,6 +224,8 @@ def record_graph(
     torch: TorchRuntime, revision: str,
 ) -> None:
     """Record full-window and sliding-window graph outputs on CT crops."""
+    from tests.fixture_cases import predictor_input, predictor_weights, small_weights, window_input
+
     shapes = required_shapes()
     common: dict[str, object] = {
         "schema_version": 3, "upstream_revision": revision,
@@ -255,8 +250,11 @@ def record_graph(
     for part in range(8):
         start, stop = 12 * part, 12 * (part + 1)
         info = {**common, "weights_seed": 1729, "depth_start": start, "depth_stop": stop}
-        save(output / f"unest_window_{part}.npz", metadata=np.array(json.dumps(info)),
-             output=values[:, :, start:stop])
+        save(
+            output / f"unest_window_{part}.npz",
+            metadata=np.array(json.dumps(info, allow_nan=False)),
+            output=values[:, :, start:stop],
+        )
     print("Recorded eight full-graph CT output tiles", flush=True)
 
     class StandIn:
@@ -287,7 +285,7 @@ def record_graph(
         info = {**common, "weights_seed": 2000, "input_shape": input_shape,
                 "window_batches": network.batches}
         save(output / f"unest_predictor_stand_in_batch{batch}.npz",
-             metadata=np.array(json.dumps(info)), output=values)
+             metadata=np.array(json.dumps(info, allow_nan=False)), output=values)
     model = reduced_model(bundle)
     weights = predictor_weights(shapes, 2100)
     if set(model.state_dict()) != set(weights) or any(
@@ -302,13 +300,23 @@ def record_graph(
         values = inferer(4)(torch.from_numpy(predictor_input(input_shape)), model).numpy()
     info = {**common, "weights_seed": 2100, "input_shape": input_shape,
             "window_batches": [1]}
-    save(output / "unest_predictor_full_batch4.npz", metadata=np.array(json.dumps(info)),
-         output=values)
+    save(
+        output / "unest_predictor_full_batch4.npz",
+        metadata=np.array(json.dumps(info, allow_nan=False)),
+        output=values,
+    )
     print("Recorded sliding-window CT predictor outputs", flush=True)
 
 
 def record(model_zoo: Path, output: Path) -> None:
     """Run the bundle's own transforms and save their output outside Git."""
+    from tests.fixture_cases import (
+        HEADER_CASES,
+        RUNNER_CASES,
+        write_header_case,
+        write_runner_case,
+    )
+
     revision = subprocess.run(
         ["git", "-C", str(model_zoo), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True,
@@ -379,7 +387,9 @@ def record(model_zoo: Path, output: Path) -> None:
                 "source": "configs/inference.json preprocessing and postprocessing",
             }
             cast(ArchiveWriter, np.savez_compressed)(
-                output / f"runner_{name}.npz", metadata=np.array(json.dumps(info)), **payload,
+                output / f"runner_{name}.npz",
+                metadata=np.array(json.dumps(info, allow_nan=False)),
+                **payload,
             )
             print(f"Recorded {name}", flush=True)
     record_runner(bundle, output, parser_factory, torch, nib, revision)
@@ -387,6 +397,11 @@ def record(model_zoo: Path, output: Path) -> None:
 
 
 def main() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for folder in (root, root / "src"):
+        text = str(folder)
+        if text not in sys.path:
+            sys.path.insert(0, text)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-zoo", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)

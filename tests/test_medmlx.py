@@ -196,7 +196,7 @@ def test_full_float32_precisions_refuse_a_tf32_process(
 
     from unest_mlx import mlx_model
 
-    monkeypatch.setattr(mlx_model, "require_tf32", lambda: None)
+    monkeypatch.setattr(mlx_model, "tf32_active", lambda: True)
     with pytest.raises(InvalidInputError, match="new process"):
         mlx_model.UNesT(
             {}, mx=cast(MlxRuntime, object()), precision=cast(Literal["source-fp32"], precision)

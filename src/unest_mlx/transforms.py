@@ -34,7 +34,6 @@ from typing import cast
 import numpy as np
 from medmlx_core import transforms as core_transforms
 from medmlx_core.geometry import AFFINE_TOL as AFFINE_TOL
-from medmlx_core.geometry import fma as fma
 from medmlx_core.metal_resample import bundle_resample
 from numpy.typing import ArrayLike, NDArray
 

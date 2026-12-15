@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core import request_tf32, require_tf32
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.runtime import apple_gpu_generation, tf32_active
 from medmlx_core.typing import MlxRuntime, NeuralRuntime
 
 if TYPE_CHECKING:
@@ -46,15 +47,6 @@ PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "tf32", "fast-f
 # Spatial edge from which a residual block is evaluated one convolution at a time:
 # the network's 96-cubed windows at full resolution.
 _STAGED_EDGE = 96
-
-
-def _tf32_active() -> bool:
-    """Return whether this process's float32 products are TF32; MLX fixes it per process."""
-    try:
-        require_tf32()
-    except InvalidInputError:
-        return False
-    return True
 
 
 class UNesT:
@@ -96,7 +88,7 @@ class UNesT:
         if precision == "tf32":
             request_tf32(True)
             require_tf32()
-        elif _tf32_active():
+        elif tf32_active():
             raise InvalidInputError(
                 f"precision={precision!r} needs full float32 products, but this process already "
                 "runs TF32 (an earlier precision='tf32' run or MLX_ENABLE_TF32=1); "
@@ -111,6 +103,7 @@ class UNesT:
         self._fp16_weights: dict[str, array] = {}
         self._mlx_conv_weights: dict[tuple[str, object], array] = {}
         self._deconv_weights: dict[tuple[str, object], array] = {}
+        self._decoder_weights: dict[str, array] = {}
         self._zero_biases: dict[tuple[int, object], array] = {}
 
     def _weight_for(self, key: str, dtype: object) -> array:
@@ -318,12 +311,21 @@ class UNesT:
             mx=mx,
         )
 
+    def _decoder_weight(self, key: str, weight: array) -> array:
+        cached = self._decoder_weights.get(key)
+        if cached is None:
+            cached = self.mx.contiguous(self.mx.transpose(weight, (2, 3, 4, 1, 0)))
+            self._decoder_weights[key] = cached
+        return cached
+
     def _split_decoder(self, features: array, skip: array) -> tuple[array, array] | None:
         """Avoid the full-resolution 64-channel join for both decoder branches on M5."""
         mx = self.mx
         prefix = "decoder1.conv_block"
-        spatial = self.weights[f"{prefix}.conv1.conv.weight"]
-        shortcut = self.weights.get(f"{prefix}.conv3.conv.weight")
+        spatial_key = f"{prefix}.conv1.conv.weight"
+        shortcut_key = f"{prefix}.conv3.conv.weight"
+        spatial = self.weights[spatial_key]
+        shortcut = self.weights.get(shortcut_key)
         if not (
             features.shape[1:] == (96, 96, 96, 32)
             and skip.shape == features.shape
@@ -333,11 +335,15 @@ class UNesT:
             and f"{prefix}.conv1.conv.bias" not in self.weights
             and f"{prefix}.conv3.conv.bias" not in self.weights
             and features.dtype == skip.dtype == spatial.dtype == shortcut.dtype == mx.float32
-            and str(mx.device_info().get("architecture", "")).startswith("applegpu_g17")
+            and (apple_gpu_generation(mx) or 0) >= 17
         ):
             return None
-        first = decoder_conv(features, skip, spatial, mx)
-        residual = decoder_conv(features, skip, shortcut, mx)
+        first = decoder_conv(
+            features, skip, self._decoder_weight(spatial_key, spatial), mx, transposed=True
+        )
+        residual = decoder_conv(
+            features, skip, self._decoder_weight(shortcut_key, shortcut), mx, transposed=True
+        )
         return first, residual
 
     def _deconv_ndhwc(self, x: array, prefix: str) -> array:

@@ -51,7 +51,7 @@ _NONPOSITIVE_LOGIT_EDGES = st.one_of(
 @given(
     values=hnp.arrays(
         np.float32,
-        shape=st.sampled_from([(8,), (16,)]),
+        shape=st.tuples(st.integers(1, 32)),
         elements=_NONPOSITIVE_LOGIT_EDGES,
     )
 )
@@ -86,6 +86,7 @@ def test_softmax_sleef_expf_no_warnings_and_matches_edge_regimes(values: FloatAr
 
 
 @pytest.mark.mlx
+@pytest.mark.parametrize("non_cubic", [False, True])
 @settings(max_examples=20, deadline=None)
 @given(
     level=st.integers(min_value=0, max_value=2),
@@ -93,10 +94,9 @@ def test_softmax_sleef_expf_no_warnings_and_matches_edge_regimes(values: FloatAr
         lambda e: e % 6 != 0
     ),
     other=st.integers(min_value=6, max_value=12),
-    non_cubic=st.booleans(),
 )
 def test_transformer_level_rejects_invalid_spatial_edges(
-    mx: MlxRuntime, level: int, edge: int, other: int, non_cubic: bool
+    mx: MlxRuntime, non_cubic: bool, level: int, edge: int, other: int
 ) -> None:
     """transformer_level raises ValueError instead of silently truncating edge // 6."""
     weights, _ = level_case(level, seed=11)
@@ -164,41 +164,46 @@ def test_wrongly_shaped_logits_raise_model_execution_error(
             medmlx.run(image_path=image_path, weights_path=weights_dir, output_dir=tmp_path / "out")
 
 
+_SIGNED_SPACING = st.one_of(
+    st.floats(-2.2, -0.8, allow_nan=False, allow_infinity=False),
+    st.floats(0.8, 2.2, allow_nan=False, allow_infinity=False),
+)
+
+
 @pytest.mark.mlx
 @settings(max_examples=15, deadline=None)
 @given(
     shape=st.tuples(st.integers(3, 6), st.integers(3, 6), st.integers(3, 6)),
-    spacings=st.tuples(
-        st.floats(0.8, 2.2, allow_nan=False, allow_infinity=False),
-        st.floats(0.8, 2.2, allow_nan=False, allow_infinity=False),
-        st.floats(0.8, 2.2, allow_nan=False, allow_infinity=False),
-    ),
+    spacings=st.tuples(_SIGNED_SPACING, _SIGNED_SPACING, _SIGNED_SPACING),
     perm=st.permutations([0, 1, 2]),
-    signs=st.tuples(
-        st.sampled_from([-1.0, 1.0]),
-        st.sampled_from([-1.0, 1.0]),
-        st.sampled_from([-1.0, 1.0]),
-    ),
-    seed=st.integers(0, 10000),
+    data=st.data(),
 )
 def test_labels_from_logits_matches_softmax_then_blockwise_argmax(
     shape: tuple[int, int, int],
     spacings: tuple[float, float, float],
     perm: list[int],
-    signs: tuple[float, float, float],
-    seed: int,
+    data: st.DataObject,
 ) -> None:
     """Fused labels_from_logits matches softmax + bundle_resample argmax + orient."""
-    rng = np.random.default_rng(seed)
-    linear = np.eye(3, dtype=np.float64)[:, perm] * np.array(
-        [s * g for s, g in zip(spacings, signs, strict=True)], dtype=np.float64
-    )
+    linear = np.eye(3, dtype=np.float64)[:, perm] * np.array(spacings, dtype=np.float64)
     affine: DoubleArray = np.eye(4, dtype=np.float64)
     affine[:3, :3] = linear
-    affine[:3, 3] = rng.uniform(-30.0, 30.0, size=3)
+    affine[:3, 3] = data.draw(
+        hnp.arrays(
+            np.float64,
+            shape=(3,),
+            elements=st.floats(-30.0, 30.0, allow_nan=False, allow_infinity=False),
+        )
+    )
 
     _, geometry = transforms.preprocess(np.zeros(shape, dtype=np.float32), affine)
-    logits = rng.standard_normal((4, *geometry.network_shape)).astype(np.float32)
+    logits = data.draw(
+        hnp.arrays(
+            np.float32,
+            shape=(4, *geometry.network_shape),
+            elements=st.floats(-4.0, 4.0, width=32, allow_nan=False, allow_infinity=False),
+        )
+    )
 
     fused = transforms.labels_from_logits(logits, geometry)
     probabilities = transforms.softmax(logits)
