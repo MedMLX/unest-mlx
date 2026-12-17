@@ -11,14 +11,16 @@ so far (the kidneys were missed), so check enhancement before running it.
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 from medmlx_core import request_tf32
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -54,6 +56,8 @@ MODEL: ModelDeclaration = {
         for phase in ("arterial", "portal_venous")
     ],
     "run": "unest_mlx.medmlx:run",
+    "validate_arguments": "unest_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "unest_mlx.medmlx:estimate_peak_bytes",
     "cohort": "unest_mlx.medmlx:load_model",
     # Measured MLX peak for a 512x512x99 contrast CT; larger inputs need more.
     "peak_memory_gb": 4.0,
@@ -70,6 +74,37 @@ MODEL: ModelDeclaration = {
 # configs/inference.json: SlidingWindowInferer(roi_size=[96, 96, 96], sw_batch_size=4,
 # overlap=0.5). The roi size and overlap are fixed in UNesTPredictor.
 SW_BATCH_SIZE = 4
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Budget a full kidney grid plus the measured four-window UNesT working set."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        return None
+    batch = arguments.get("sw_batch_size", SW_BATCH_SIZE)
+    if type(batch) is not int or batch < 1:
+        return None
+    # The network sees 1 mm voxels. Charge one input, four logits and blend weights
+    # beyond the reference CT. Extra windows scale the entire measured working set.
+    voxels = math.prod(max(96, math.ceil(n)) for n in extent)
+    peak = math.ceil(4_000_000_000 * max(1, batch / SW_BATCH_SIZE))
+    return peak + 24 * max(0, voxels - 512 * 512 * 99)
+
+
+def validate_arguments(*, precision: str, sw_batch_size: object, **_: object) -> None:
+    """Check window batching and allowed arithmetic without changing the MLX process."""
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    if type(sw_batch_size) is not int or sw_batch_size < 1:
+        raise InvalidInputError("sw_batch_size must be a positive integer")
 
 
 def run(
