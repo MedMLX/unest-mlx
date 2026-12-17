@@ -121,7 +121,7 @@ logits = predictor(volume)  # NumPy float32, Bx4xDxHxW
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unest` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe unest
 ```
 
