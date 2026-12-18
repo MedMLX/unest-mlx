@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 from medmlx_core import request_tf32
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -83,11 +83,8 @@ def estimate_peak_bytes(
     """Budget a full kidney grid plus the measured four-window UNesT working set."""
     if len(images) != 1 or arguments.get("weights_path") is not None:
         return None
-    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
-    if len(shape) != 3 or not spacing or len(spacing) != 3:
-        return None
-    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
-    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+    extent = physical_extent_mm(images[0])
+    if extent is None:
         return None
     batch = arguments.get("sw_batch_size", SW_BATCH_SIZE)
     if type(batch) is not int or batch < 1:
