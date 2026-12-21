@@ -16,7 +16,7 @@ Segment the renal cortex, medulla and collecting system in contrast-enhanced CT 
 
 <sub>CT views from [AMOS22](https://doi.org/10.5281/zenodo.7262581), shared under CC BY-SA 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/unest-mlx/) · [Weights](https://huggingface.co/MedMLX/unest-renal-ct-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
+[Model guide](https://medmlx.org/models/unest-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/unest-renal-ct-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 </div>
 
