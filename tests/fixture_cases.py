@@ -36,7 +36,7 @@ def ct_path() -> Path:
 
 
 def recording(name: str) -> Path:
-    """Return the recorded fixture path or skip when an external reference is absent."""
+    """Return the recorded fixture path, or name the command that makes it."""
     if name.startswith(("runner_", "unest_window_", "unest_predictor_")):
         default = Path(__file__).resolve().parents[1] / "work" / "real-reference"
         directory = os.environ.get("MEDMLX_TEST_REFERENCES", str(default))
@@ -44,7 +44,10 @@ def recording(name: str) -> Path:
     else:
         path = FIXTURES / f"{name}.npz"
     if not path.is_file():
-        pytest.skip(f"Missing upstream fixture (set MEDMLX_TEST_REFERENCES): {path}")
+        raise FileNotFoundError(
+            f"{path} is missing. Record it with scripts/record_transform_reference.py "
+            "(tests/README.md)"
+        )
     return path
 
 
