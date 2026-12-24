@@ -330,7 +330,7 @@ def record(model_zoo: Path, output: Path) -> None:
     bundle = model_zoo / "models" / "renalStructures_UNEST_segmentation"
     parser_factory = cast(Callable[[], ConfigParser], import_module("monai.bundle").ConfigParser)
     torch = cast(TorchRuntime, import_module("torch"))
-    nib = cast(NiftiIo, import_module("nibabel"))
+    nib = cast("NiftiIo", import_module("nibabel"))
     torch.set_num_threads(1)
     output.mkdir(parents=True, exist_ok=True)
     for index, name in enumerate(sorted((*RUNNER_CASES, *HEADER_CASES))):
