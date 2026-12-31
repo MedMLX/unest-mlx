@@ -135,7 +135,7 @@ def run(
         sw_batch_size: Positive number of windows evaluated together; defaults to
             the source batch of four. Smaller batches reduce activation residency.
         precision: Numerical precision mode: ``"source-fp32"`` (default, exact
-            source-parity FP32), ``"fast-fp32"`` (FP32 + exact split-FP16 NAX),
+            source-parity FP32), ``"fast-fp32"`` (FP32 + split-FP16 NAX),
             ``"tf32"`` (M5 TF32 matmuls + NAX), or ``"fast-fp16"`` (FP16 NAX
             convolutions, deconv, and transformer matmuls with FP32 normalization,
             softmax, and output logits).
@@ -166,12 +166,11 @@ def run(
     # Check every argument before downloading weights or loading MLX.
     source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
     _check_precision(precision)
+    reader_affine, network_input, geometry = _read(source)
     mx = import_mlx() if weights_path is None else None
     weights = weights_file("unest", weights_path, "unest.safetensors")
-    reader_affine, network_input, geometry = _read(source)
     if mx is None:
         mx = import_mlx()
-    # The one-shot run builds the network after preprocessing, as before.
     network = _load_network(weights, mx=mx, precision=precision)
     return _segment(
         network, mx, network_input, geometry, reader_affine, mask_path,
@@ -303,7 +302,7 @@ def _segment(
     predictor = UNesTPredictor(network, mx=mx, sw_batch_size=sw_batch_size)
     try:
         logits = predictor(network_input[None])
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         raise ModelExecutionError(str(error)) from error
     logits = logits[0]
     if logits.ndim != 4 or tuple(logits.shape[1:]) != geometry.network_shape:

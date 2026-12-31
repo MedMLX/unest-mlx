@@ -12,7 +12,7 @@ masks unchanged.
 | [Overlapped inference](#overlapped-inference-and-stitching) | Inference and stitching 80.78 → 74.04 s (8.3%), peak MLX 6.72 → 6.24 GiB on HCC_063 (M1 Max) | Byte-identical masks |
 | [Staged network evaluation](#staged-network-evaluation) | Peak MLX 5.99 → 3.95 GB on HCC_063 (M5 Max); runner call 26.5 → 27.8 s | Byte-identical masks |
 | [Separable resampling](#separable-resampling) | Warm preprocessing 587 → 293 ms and restoration 884 → 367 ms on HCC_004; end-to-end change within the 2% band | Bit-identical logits and masks |
-| [MLX cache cap](#paired-cap-sweep) | Not adopted: footprint falls 29.6% to 39.7% but the full run slows by 4.9% to 46.4% | Byte-identical masks |
+| [MLX cache cap](#paired-cap-sweep) | In the sweep, footprint fell 29.6% to 39.7% and full run time rose by 4.9% to 46.4% | Byte-identical masks |
 
 ## Measurement setup
 
@@ -146,9 +146,11 @@ logit bit and every byte of the written mask.
 
 ## MLX buffer cache
 
-The MLX buffer cache holds most of the process footprint. Capping it cuts the
-footprint but slows the full run beyond the 3% allowance, so UNesT keeps the
-default cache policy. The sweep used the separable resampler above, in float32.
+By default, `medmlx-core` limits MLX's free buffer cache to 512 MiB, 1 GiB or
+2 GiB based on system memory. Set `MEDMLX_MLX_CACHE_LIMIT_MB` to a size in MiB
+to override that limit or to `off` to leave the MLX setting unchanged.
+
+The sweep used the separable resampler above, in float32.
 
 ### Uncapped memory attribution
 

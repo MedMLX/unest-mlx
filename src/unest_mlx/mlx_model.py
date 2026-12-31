@@ -66,7 +66,7 @@ class UNesT:
             parameter raises ``KeyError`` at call time, not here.
         mx: MLX runtime from ``medmlx_core.runtime.import_mlx()``.
         precision: ``"source-fp32"`` (default, exact source-parity FP32 + 1-channel
-            direct Metal stem), ``"fast-fp32"`` (FP32 + exact split-FP16 M5 NAX
+            direct Metal stem), ``"fast-fp32"`` (FP32 + split-FP16 M5 NAX
             convolutions), ``"tf32"`` (M5 TF32 matmuls + NAX convolutions), or
             ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, deconv, and transformer
             matmuls with FP32 normalization, softmax, and output logits). MLX fixes TF32

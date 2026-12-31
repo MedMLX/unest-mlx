@@ -12,7 +12,7 @@ import medmlx_core.weights as core_weights
 import nibabel as nib_runtime
 import numpy as np
 import pytest
-from medmlx_core.errors import AssetNotReadyError, InvalidInputError
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 
@@ -130,7 +130,7 @@ def test_run_converts_meter_and_micron_headers_to_millimeters(
 
 @pytest.mark.parametrize(
     "problem", ["bad_suffix", "non_bool_overwrite", "existing_output", "dangling_output",
-                "zero_batch", "bool_batch"]
+                "zero_batch", "bool_batch", "corrupt_image"]
 )
 def test_run_rejects_bad_arguments_before_downloading_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -143,7 +143,10 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
 
     monkeypatch.setattr(core_weights, "weights_dir", download)
     source = tmp_path / ("scan.txt" if problem == "bad_suffix" else "scan.nii.gz")
-    source.write_bytes(b"unread")
+    if problem in {"corrupt_image", "bad_suffix"}:
+        source.write_bytes(b"invalid NIfTI")
+    else:
+        nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4)), source)
     output_dir = tmp_path / "out"
     if problem == "existing_output":
         output_dir.mkdir()
@@ -175,8 +178,7 @@ def test_rejects_missing_or_unconverted_weights(
         affine[:3, 3] += affine[:3, :3] @ np.array([200, 200, 40])
         nib.save(nib.Nifti1Image(crop, affine), image)
     else:
-        # These cases reject the checkpoint before reading the input file.
-        image.touch()
+        nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4)), image)
     folder = tmp_path / "weights"
     folder.mkdir()
     weights = folder / ("model.pt" if defect == "torch" else "unest.safetensors")
@@ -189,6 +191,28 @@ def test_rejects_missing_or_unconverted_weights(
     given = weights if defect == "file" else folder
     with pytest.raises(AssetNotReadyError):
         medmlx.run(image_path=image, weights_path=given, output_dir=tmp_path / "out")
+
+
+@pytest.mark.mlx
+def test_run_translates_sliding_window_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx_core import sliding_window
+
+    def load_stub(*args: object, **kwargs: object) -> object:
+        return object()
+
+    def bad_window(*args: object, **kwargs: object) -> NoReturn:
+        raise ValueError("window output has the wrong shape")
+
+    image = tmp_path / "image.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4)), image)
+    (tmp_path / "unest.safetensors").touch()
+    monkeypatch.setattr(medmlx, "_load_network", load_stub)
+    monkeypatch.setattr(sliding_window, "sliding_window_inference", bad_window)
+    with pytest.raises(ModelExecutionError) as failure:
+        medmlx.run(image_path=image, weights_path=tmp_path, output_dir=tmp_path)
+    assert isinstance(failure.value.__cause__, ValueError)
 
 
 def test_run_rejects_invalid_precision_and_cli_exposes_option(

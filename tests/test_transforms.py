@@ -17,6 +17,7 @@ from tests.fixture_cases import (
     write_header_case,
     write_runner_case,
 )
+from tests.numerical import full_probabilities
 from unest_mlx import transforms
 from unest_mlx._typing import DoubleArray, FloatArray
 
@@ -64,7 +65,7 @@ def test_postprocessing_matches_monai_bitwise(case: Case) -> None:
     """Compare postprocessing with the MONAI recording bitwise."""
     affine, data, expected = case
     _, geometry = transforms.preprocess(data, affine)
-    probabilities = transforms.softmax(expected["logits"])
+    probabilities = full_probabilities(expected["logits"])
     assert np.array_equal(probabilities, expected["probabilities"])
     labels = transforms.labels_from_logits(expected["logits"], geometry)
     assert labels.dtype == expected["saved"].dtype == np.float32
