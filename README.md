@@ -30,6 +30,9 @@ Segment the renal cortex, medulla and collecting system in contrast-enhanced CT 
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -122,9 +125,19 @@ blending and `sw_batch_size=4` by default.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unest` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor unest
 medmlx describe unest
+```
+
+Open `outputs/cli-kidneys/mask.nii.gz` over the original CT and check the renal labels.
+
+```sh
+medmlx run unest image_path=ct.nii.gz output_dir=outputs/cli-kidneys
 ```
 
 ## License
