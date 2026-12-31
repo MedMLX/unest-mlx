@@ -113,8 +113,10 @@ volume = np.zeros((1, 1, 96, 96, 96), dtype=np.float32)  # preprocessed CT, Bx1x
 logits = predictor(volume)  # NumPy float32, Bx4xDxHxW
 ```
 
-`UNesTPredictor` uses the upstream 96³ windows with overlap 0.5 and constant blending;
-`sw_batch_size` defaults to four.
+To match `run`, reorient CT data to RAS, resample to 1 mm spacing with bilinear
+interpolation, clip to −175 through 250 HU and scale to `[0, 1]`. `UNesTPredictor`
+returns raw logits on that grid. It uses 96³ windows with 0.5 overlap, constant
+blending and `sw_batch_size=4` by default.
 
 ## Use with MedMLX
 
