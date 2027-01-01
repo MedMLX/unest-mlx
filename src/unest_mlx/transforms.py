@@ -182,10 +182,12 @@ def source_softmax(size: int) -> core_transforms.SourceSoftmax:
 
 def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
     """Restore source-grid labels directly from network logits in depth slabs."""
-    labels, affine = bundle_resample(
+    labels, _ = bundle_resample(
         logits, geometry.network_affine, geometry.oriented_affine, geometry.oriented_shape,
         arithmetic="small-bmm", argmax=True, softmax=source_softmax(logits[0].size),
     )
+    # Undo the recorded axis moves from an exact RAS grid. At 45 degrees of obliquity
+    # rounding could give the oriented affine other axis codes than the scan had.
     axcodes = core_transforms.axis_codes(geometry.original_affine)
-    return core_transforms.orient(labels, affine, axcodes)[0][0]
+    return core_transforms.orient(labels, np.eye(4), axcodes)[0][0]
 

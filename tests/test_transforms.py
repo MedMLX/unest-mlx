@@ -1,5 +1,6 @@
 """Bitwise preprocessing, inversion, and writing against seeded upstream MONAI recordings."""
 
+from itertools import permutations, product
 from pathlib import Path
 from typing import cast
 
@@ -85,3 +86,23 @@ def test_writer_matches_upstream_saved_data_and_grid(case: Case, tmp_path: Path)
     assert np.array_equal(np.asanyarray(image.dataobj), expected["saved"])
     assert np.array_equal(image.affine, expected["saved_affine"])
     assert [int(image.header[key]) for key in ("qform_code", "sform_code")] == [1, 1]
+
+
+def test_labels_return_to_their_voxels_at_45_degrees_of_obliquity() -> None:
+    """Two voxel axes are equally close to R, so rounding picks the scan's axis codes."""
+    turn, tilt = np.deg2rad(45), np.deg2rad(20)
+    directions = np.array(
+        [[np.cos(turn), -np.sin(turn), 0], [np.sin(turn), np.cos(turn), 0], [0, 0, 1]]
+    ) @ np.array([[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]])
+    source = np.random.default_rng(3).integers(0, 4, (3, 4, 5)).astype(np.float32)
+    data = transforms.A_MIN + source * np.float32((transforms.A_MAX - transforms.A_MIN) / 3)
+    for order in permutations(range(3)):
+        for signs in product((1.0, -1.0), repeat=3):
+            affine = np.eye(4)
+            affine[:3, :3] = directions[:, order] * signs
+            affine[:3, 3] = (-50.0, 30.0, -700.0)
+            image, geometry = transforms.preprocess(data, affine)
+            classes = np.arange(4)[:, None, None, None]
+            logits = np.where(classes == np.rint(image * 3), np.float32(4), np.float32(-4))
+            labels = transforms.labels_from_logits(logits, geometry)
+            np.testing.assert_array_equal(labels, source, err_msg=f"{order} {signs}")
