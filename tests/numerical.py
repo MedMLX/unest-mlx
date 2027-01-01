@@ -7,9 +7,17 @@ from typing import cast
 import numpy as np
 
 from tests._contracts import NumericalContract, NumericalRule
+from unest_mlx import transforms
 from unest_mlx._typing import FloatArray
 
 CONTRACT = Path(__file__).resolve().parents[1] / "tests/fixtures/numerical_contract.json"
+
+
+def full_probabilities(logits: FloatArray) -> FloatArray:
+    """Evaluate the restoration callback at every voxel for comparison with MONAI."""
+    values = logits.reshape(logits.shape[0], -1)
+    offsets = np.arange(values.shape[1], dtype=np.int64)
+    return transforms.source_softmax(offsets.size)(values, offsets).reshape(logits.shape)
 
 
 def _rule(name: str) -> NumericalRule:

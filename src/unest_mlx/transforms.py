@@ -25,9 +25,6 @@ package's scope.
 
 from __future__ import annotations
 
-import os
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import cast
 
@@ -46,12 +43,6 @@ PIXDIM = (1.0, 1.0, 1.0)
 AXCODES = "RAS"
 # ScaleIntensityRanged window: -175..250 HU is mapped linearly to 0..1 and clipped.
 A_MIN, A_MAX, B_MIN, B_MAX = -175, 250, 0.0, 1.0
-# The source softmax evaluates disjoint spatial blocks concurrently.
-_THREADS = min(8, os.cpu_count() or 1)
-# Output voxels per block. The concurrent blocks together span the 2**21 voxels
-# that bounded the serial loop's float64 temporaries, so threading does not
-# raise peak memory. Every voxel's value is independent of the block size.
-_BLOCK_VOXELS = max(1, (1 << 21) // _THREADS)
 # Float32 lanes used by the pinned Torch reference's vectorized softmax.
 _VECTOR_LANES = 8
 # Largest float32 whose expf is finite (0x42b17217); larger values overflow to +inf.
@@ -83,21 +74,6 @@ def _two_sum(a: DoubleArray, b: DoubleArray) -> tuple[DoubleArray, DoubleArray]:
     total = a + b
     shifted = total - a
     return total, (a - (total - shifted)) + (b - shifted)
-
-
-def _each_block(starts: range, work: Callable[[int], None]) -> None:
-    """Run ``work`` for each block start on a thread pool, re-raising its first error.
-
-    Blocks write disjoint outputs and NumPy releases the GIL in their arithmetic
-    and gathers, so the threads change only the elapsed time, not any value.
-    """
-
-    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        for task in [pool.submit(work, start) for start in starts]:
-            task.result()
-
-
-# --- bundle pipeline ----------------------------------------------------------------
 
 
 def preprocess(data: FloatArray, affine: DoubleArray) -> tuple[FloatArray, Geometry]:
@@ -178,7 +154,7 @@ def _sleef_expf(values: FloatArray) -> FloatArray:
     return np.where(np.isnan(values), values, u).astype(np.float32)
 
 
-def _source_softmax(block: FloatArray, scalar: bool) -> FloatArray:
+def _block_softmax(block: FloatArray, scalar: bool) -> FloatArray:
     """Evaluate a block with Torch's SIMD exponential or its scalar tail."""
     shifted = block - block.max(axis=0)
     exponent = (np.exp(shifted.astype(np.float64)).astype(np.float32)
@@ -189,44 +165,8 @@ def _source_softmax(block: FloatArray, scalar: bool) -> FloatArray:
     return exponent / total
 
 
-def softmax(logits: FloatArray, *, out: FloatArray | None = None) -> FloatArray:
-    """Torch's float32 CPU softmax over the channel axis (axis 0 of ``(C, X, Y, Z)``).
-
-    Torch exponentiates eight spatial positions at a time with SLEEF ``exp``; the
-    remaining positions use the C library ``expf``. Both divide by the channel sum.
-    """
-
-    logits = np.asarray(logits, dtype=np.float32)
-    flat = logits.reshape(logits.shape[0], -1)
-    if out is None:
-        output = np.empty_like(flat)
-    else:
-        # Each block reads its own voxels before writing them, so ``out`` may be
-        # ``logits``; a contiguous buffer keeps the reshape a view of it.
-        if out.shape != logits.shape or out.dtype != np.float32 or not out.flags.c_contiguous:
-            raise ValueError("softmax out must be a C-contiguous float32 array like logits")
-        output = out.reshape(flat.shape)
-    vectorized = flat.shape[1] - flat.shape[1] % _VECTOR_LANES
-
-    def softmax_block(start: int) -> None:
-        """Compute source-ordered softmax for one block of output voxels."""
-        stop = min(start + _BLOCK_VOXELS, flat.shape[1])
-        for begin, end, scalar in (
-            (start, min(stop, vectorized), False),
-            (max(start, vectorized), stop, True),
-        ):
-            if begin >= end:
-                continue
-            output[:, begin:end] = _source_softmax(flat[:, begin:end], scalar)
-
-
-    _each_block(range(0, flat.shape[1], _BLOCK_VOXELS), softmax_block)
-    return output.reshape(logits.shape)
-
-
-def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
-    """Restore source-grid labels directly from network logits in depth slabs."""
-    size = int(np.prod(logits.shape[1:]))
+def source_softmax(size: int) -> core_transforms.SourceSoftmax:
+    """Select Torch's vector or scalar exponential by voxel offset in the full source grid."""
     vectorized = size - size % _VECTOR_LANES
 
     def exact(values: FloatArray, offsets: NDArray[np.int64]) -> FloatArray:
@@ -234,13 +174,20 @@ def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
         scalar = offsets >= vectorized
         for use_scalar, selected in ((False, ~scalar), (True, scalar)):
             if selected.any():
-                probabilities[:, selected] = _source_softmax(values[:, selected], use_scalar)
+                probabilities[:, selected] = _block_softmax(values[:, selected], use_scalar)
         return probabilities
 
-    labels, affine = bundle_resample(
+    return exact
+
+
+def labels_from_logits(logits: FloatArray, geometry: Geometry) -> FloatArray:
+    """Restore source-grid labels directly from network logits in depth slabs."""
+    labels, _ = bundle_resample(
         logits, geometry.network_affine, geometry.oriented_affine, geometry.oriented_shape,
-        arithmetic="small-bmm", argmax=True, softmax=exact,
+        arithmetic="small-bmm", argmax=True, softmax=source_softmax(logits[0].size),
     )
+    # Undo the recorded axis moves from an exact RAS grid. At 45 degrees of obliquity
+    # rounding could give the oriented affine other axis codes than the scan had.
     axcodes = core_transforms.axis_codes(geometry.original_affine)
-    return core_transforms.orient(labels, affine, axcodes)[0][0]
+    return core_transforms.orient(labels, np.eye(4), axcodes)[0][0]
 

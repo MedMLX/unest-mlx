@@ -21,6 +21,7 @@ from medmlx_core.typing import MlxRuntime
 
 from tests._contracts import NiftiIo
 from tests.fixture_cases import level_case
+from tests.numerical import full_probabilities
 from unest_mlx import UNesT, medmlx, mlx_weights, transforms
 from unest_mlx._typing import DoubleArray, FloatArray
 
@@ -60,7 +61,7 @@ def test_softmax_sleef_expf_no_warnings_and_matches_edge_regimes(values: FloatAr
     logits = np.stack([np.zeros_like(values), values], axis=0).reshape(2, values.size, 1, 1)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        probs = transforms.softmax(logits)
+        probs = full_probabilities(logits)
 
     assert probs.dtype == np.float32
     assert probs.shape == logits.shape
@@ -206,7 +207,7 @@ def test_labels_from_logits_matches_softmax_then_blockwise_argmax(
     )
 
     fused = transforms.labels_from_logits(logits, geometry)
-    probabilities = transforms.softmax(logits)
+    probabilities = full_probabilities(logits)
     resampled, resampled_affine = bundle_resample(
         probabilities,
         geometry.network_affine,

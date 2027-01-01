@@ -23,7 +23,9 @@ from medmlx_core import request_tf32
 from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import artifact
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import axis_codes
 from medmlx_core.typing import MlxRuntime
@@ -98,8 +100,7 @@ def estimate_peak_bytes(
 
 def validate_arguments(*, precision: str, sw_batch_size: object, **_: object) -> None:
     """Check window batching and allowed arithmetic without changing the MLX process."""
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    parse_precision(precision, _PRECISIONS)
     if type(sw_batch_size) is not int or sw_batch_size < 1:
         raise InvalidInputError("sw_batch_size must be a positive integer")
 
@@ -134,7 +135,7 @@ def run(
         sw_batch_size: Positive number of windows evaluated together; defaults to
             the source batch of four. Smaller batches reduce activation residency.
         precision: Numerical precision mode: ``"source-fp32"`` (default, exact
-            source-parity FP32), ``"fast-fp32"`` (FP32 + exact split-FP16 NAX),
+            source-parity FP32), ``"fast-fp32"`` (FP32 + split-FP16 NAX),
             ``"tf32"`` (M5 TF32 matmuls + NAX), or ``"fast-fp16"`` (FP16 NAX
             convolutions, deconv, and transformer matmuls with FP32 normalization,
             softmax, and output logits).
@@ -165,12 +166,11 @@ def run(
     # Check every argument before downloading weights or loading MLX.
     source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
     _check_precision(precision)
+    reader_affine, network_input, geometry = _read(source)
     mx = import_mlx() if weights_path is None else None
     weights = weights_file("unest", weights_path, "unest.safetensors")
-    reader_affine, network_input, geometry = _read(source)
     if mx is None:
         mx = import_mlx()
-    # The one-shot run builds the network after preprocessing, as before.
     network = _load_network(weights, mx=mx, precision=precision)
     return _segment(
         network, mx, network_input, geometry, reader_affine, mask_path,
@@ -179,7 +179,7 @@ def run(
     )
 
 
-class UNesTModel:
+class UNesTModel(LoadedModel[NativeNetwork]):
     """One loaded UNesT network reused for serial CT volumes until :meth:`close`.
 
     Weight admission and network construction happen once, for one ``precision``;
@@ -188,6 +188,8 @@ class UNesTModel:
     and MLX's buffer cache is cleared after each call. ``weights_revision`` is read
     at loading.
     """
+
+    label = "UNesT model"
 
     def __init__(
         self,
@@ -199,10 +201,9 @@ class UNesTModel:
         _check_precision(precision)
         mx = import_mlx()
         weights = weights_file("unest", weights_path, "unest.safetensors")
-        self._mx = mx
         self._precision = precision
         self._revision = weights_revision(weights.parent)
-        self._network: NativeNetwork | None = _load_network(weights, mx=mx, precision=precision)
+        super().__init__(_load_network(weights, mx=mx, precision=precision), mx)
 
     def run(
         self,
@@ -217,9 +218,7 @@ class UNesTModel:
         Raises:
             RuntimeError: The model is closed.
         """
-        network = self._network
-        if network is None:
-            raise RuntimeError("UNesT model is closed")
+        network = self.network
         started = time.perf_counter()
         source, mask_path = _targets(image_path, output_dir, overwrite, sw_batch_size)
         try:
@@ -233,19 +232,6 @@ class UNesTModel:
             # Return this case's freed buffers so the next case starts from the
             # resident weights alone, as a one-shot run in a new process would.
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> UNesTModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
 
 
 def load_model(
@@ -281,8 +267,7 @@ def _targets(
 
 def _check_precision(precision: str) -> None:
     """Reject an unknown precision and switch the process to TF32 when it is requested."""
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    parse_precision(precision, _PRECISIONS)
     if precision == "tf32":
         request_tf32(True)
 
@@ -317,7 +302,7 @@ def _segment(
     predictor = UNesTPredictor(network, mx=mx, sw_batch_size=sw_batch_size)
     try:
         logits = predictor(network_input[None])
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         raise ModelExecutionError(str(error)) from error
     logits = logits[0]
     if logits.ndim != 4 or tuple(logits.shape[1:]) != geometry.network_shape:

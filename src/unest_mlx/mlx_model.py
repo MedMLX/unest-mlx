@@ -31,9 +31,8 @@ from medmlx_core.layout import conv3d_weight_to_mlx, to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import (
     PackActivation,
     PackedWeightCache,
-    nax_available,
-    nax_conv3d,
-    nax_conv3d_beneficial,
+    nax_conv3d_suitable,
+    try_nax_conv3d,
 )
 from medmlx_core.small_channel_conv import small_channel_conv3d
 from medmlx_core.upsample import deconv2x_ncdhw
@@ -67,7 +66,7 @@ class UNesT:
             parameter raises ``KeyError`` at call time, not here.
         mx: MLX runtime from ``medmlx_core.runtime.import_mlx()``.
         precision: ``"source-fp32"`` (default, exact source-parity FP32 + 1-channel
-            direct Metal stem), ``"fast-fp32"`` (FP32 + exact split-FP16 M5 NAX
+            direct Metal stem), ``"fast-fp32"`` (FP32 + split-FP16 M5 NAX
             convolutions), ``"tf32"`` (M5 TF32 matmuls + NAX convolutions), or
             ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, deconv, and transformer
             matmuls with FP32 normalization, softmax, and output logits). MLX fixes TF32
@@ -104,7 +103,6 @@ class UNesT:
         self._mlx_conv_weights: dict[tuple[str, object], array] = {}
         self._deconv_weights: dict[tuple[str, object], array] = {}
         self._decoder_weights: dict[str, array] = {}
-        self._zero_biases: dict[tuple[int, object], array] = {}
 
     def _weight_for(self, key: str, dtype: object) -> array:
         weight = self.weights[key]
@@ -124,35 +122,6 @@ class UNesT:
             self._mlx_conv_weights[cache_key] = cached
         return cached
 
-    def _bias_for(self, prefix: str, out_channels: int, dtype: object) -> array:
-        bias_key = f"{prefix}.bias"
-        if bias_key in self.weights:
-            return self._weight_for(bias_key, dtype)
-        cache_key = (out_channels, dtype)
-        cached = self._zero_biases.get(cache_key)
-        if cached is None:
-            mx_dtype = self.mx.float16 if dtype == self.mx.float16 else self.mx.float32
-            cached = self.mx.zeros((out_channels,), dtype=mx_dtype)
-            self._zero_biases[cache_key] = cached
-        return cached
-
-    def _nax_spec(self, x: array, prefix: str) -> tuple[int, int] | None:
-        mx = self.mx
-        if self.precision == "source-fp32" or not nax_available(mx):
-            return None
-        weight = self.weights[f"{prefix}.weight"]
-        if weight.ndim != 5 or tuple(int(s) for s in weight.shape[2:]) != (3, 3, 3):
-            return None
-        in_channels = int(weight.shape[1])
-        out_channels = int(weight.shape[0])
-        if x.dtype == mx.float32 and in_channels == 1:
-            return None
-        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
-        dtype_bits = 16 if x.dtype == mx.float16 else 32
-        if nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits):
-            return in_channels, out_channels
-        return None
-
     def _conv_ndhwc(
         self,
         x: array,
@@ -167,40 +136,28 @@ class UNesT:
         """Apply a named NDHWC convolution using specialized Metal kernels when beneficial."""
         mx = self.mx
         weight = self.weights[f"{prefix}.weight"]
+        bias_key = f"{prefix}.bias"
+        bias = self._weight_for(bias_key, x.dtype) if bias_key in self.weights else None
         if (
             weight.ndim == 5
             and padding == 1
             and stride == 1
             and tuple(int(s) for s in weight.shape[2:]) == (3, 3, 3)
         ):
-            in_channels = int(weight.shape[1])
-            out_channels = int(weight.shape[0])
-            if x.dtype == mx.float32 and in_channels == 1:
+            if x.dtype == mx.float32 and int(weight.shape[1]) == 1:
                 w_mlx = self._conv_weight_mlx(f"{prefix}.weight", mx.float32)
-                bias_key = f"{prefix}.bias"
-                bias = self._weight_for(bias_key, mx.float32) if bias_key in self.weights else None
                 return small_channel_conv3d(x, w_mlx, bias, layout="ndhwc", mx=mx)
-            if self._nax_spec(x, prefix) is not None:
-                w_mlx = self._conv_weight_mlx(f"{prefix}.weight", x.dtype)
-                packed = self._nax_cache.get(w_mlx, layout="ndhwc", mx=mx)
-                bias = self._bias_for(prefix, out_channels, x.dtype)
-                return nax_conv3d(
-                    x,
-                    packed,
-                    bias,
-                    layout="ndhwc",
-                    affine=affine,
-                    activation=activation,
-                    leaky_slope=leaky_slope,
-                    mx=mx,
+            if self.precision != "source-fp32":
+                out = try_nax_conv3d(
+                    x, weight, bias, cache=self._nax_cache, layout="ndhwc", weight_layout="ncdhw",
+                    affine=affine, activation=activation, leaky_slope=leaky_slope, mx=mx,
                 )
+                if out is not None:
+                    return out
 
         w_mlx = self._conv_weight_mlx(f"{prefix}.weight", x.dtype)
         out = mx.conv3d(x, w_mlx, stride=stride, padding=padding)
-        bias_key = f"{prefix}.bias"
-        if bias_key in self.weights:
-            out = out + self._weight_for(bias_key, x.dtype)
-        return out
+        return out if bias is None else out + bias
 
     def _linear(self, x: array, prefix: str) -> array:
         """Apply a named linear layer and bias, matching ``x``'s dtype."""
@@ -253,8 +210,12 @@ class UNesT:
         c1 = self._conv_ndhwc(c1_in, f"{prefix}.conv1.conv", padding=1)
         c1_next = c1.astype(mx.float16) if (is_fp16 and c1.dtype != mx.float16) else c1
         if (
-            instance_norm_ndhwc_eligible(c1)
-            and self._nax_spec(c1_next, f"{prefix}.conv2.conv") is not None
+            self.precision != "source-fp32"
+            and instance_norm_ndhwc_eligible(c1)
+            and nax_conv3d_suitable(
+                c1_next, self.weights[f"{prefix}.conv2.conv.weight"],
+                layout="ndhwc", weight_layout="ncdhw", mx=mx,
+            )
         ):
             aff1 = instance_norm_affine_ndhwc(c1, eps=1e-5, mx=mx)
             if staged:
