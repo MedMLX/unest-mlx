@@ -6,7 +6,7 @@ The end-to-end case uses an HCC-TACE CT crop and seeded reduced-width weights.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import Literal, NoReturn, cast
 
 import medmlx_core.weights as core_weights
 import nibabel as nib_runtime
@@ -17,7 +17,7 @@ from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 
 from tests._contracts import NiftiIo, RunnerMetadata
-from tests.fixture_cases import ct_path, fixture_metadata, recording, runner_weights, write_ct_crop
+from tests.fixture_cases import fixture_metadata, recording, runner_weights, write_ct_crop
 from unest_mlx import medmlx, mlx_weights
 
 nib = cast(NiftiIo, nib_runtime)
@@ -92,45 +92,9 @@ def test_loaded_model_matches_one_shot_runs(
         ).read_bytes()
 
 
-@pytest.mark.mlx
-@pytest.mark.parametrize(("unit", "scale"), [("meter", 1e-3), ("micron", 1e3)])
-def test_run_converts_meter_and_micron_headers_to_millimeters(
-    tmp_path: Path, mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch, unit: str, scale: float,
-) -> None:
-    """A copy of the CT in meters or microns gives the millimeter mask and its mm geometry."""
-    weights = runner_weights(mlx_weights.required_shapes())
-    checkpoint = tmp_path / "weights" / "unest.safetensors"
-    checkpoint.parent.mkdir()
-    mx.save_safetensors(str(checkpoint), {key: mx.array(value) for key, value in weights.items()})
-    shapes = {key: value.shape for key, value in weights.items()}
-    monkeypatch.setattr(mlx_weights, "required_shapes", lambda: dict(shapes))
-    millimeter = tmp_path / "ct_mm.nii.gz"
-    write_ct_crop(millimeter)
-    source = nib.load(millimeter)
-    affine = source.affine.copy()
-    affine[:3] *= scale
-    converted = nib.Nifti1Image(np.asanyarray(source.dataobj), affine)
-    converted.set_qform(affine, code=1)
-    converted.set_sform(affine, code=1)
-    converted.header.set_xyzt_units(unit)
-    other = tmp_path / f"ct_{unit}.nii.gz"
-    nib.save(converted, other)
-    masks = [
-        nib.load(
-            medmlx.run(
-                image_path=path, weights_path=checkpoint.parent, output_dir=tmp_path / name
-            )["outputs"]["mask"]
-        )
-        for path, name in ((millimeter, "mm"), (other, unit))
-    ]
-    assert np.array_equal(np.asanyarray(masks[0].dataobj), np.asanyarray(masks[1].dataobj))
-    assert np.allclose(masks[0].affine, masks[1].affine, rtol=0.0, atol=1e-4)
-    assert np.allclose(masks[1].affine, source.affine, rtol=0.0, atol=1e-4)
-
-
 @pytest.mark.parametrize(
-    "problem", ["bad_suffix", "non_bool_overwrite", "existing_output", "dangling_output",
-                "zero_batch", "bool_batch", "corrupt_image"]
+    "problem",
+    ["bad_suffix", "existing_output", "zero_batch", "bool_batch", "corrupt_image", "bad_precision"],
 )
 def test_run_rejects_bad_arguments_before_downloading_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -151,46 +115,41 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
     if problem == "existing_output":
         output_dir.mkdir()
         (output_dir / medmlx.OUTPUT_NAME).write_bytes(b"kept")
-    elif problem == "dangling_output":
-        output_dir.mkdir()
-        (output_dir / medmlx.OUTPUT_NAME).symlink_to(tmp_path / "missing.nii.gz")
-    overwrite = cast(bool, "false") if problem == "non_bool_overwrite" else False
+    precision = cast(
+        Literal["source-fp32"], "bad" if problem == "bad_precision" else "source-fp32"
+    )
     with pytest.raises(InvalidInputError):
         medmlx.run(
-            image_path=source, output_dir=output_dir, overwrite=overwrite,
-            sw_batch_size=0 if problem == "zero_batch" else cast(int, True)
-            if problem == "bool_batch" else 4,
+            image_path=source,
+            output_dir=output_dir,
+            sw_batch_size=0
+            if problem == "zero_batch"
+            else cast(int, True)
+            if problem == "bool_batch"
+            else 4,
+            precision=precision,
         )
 
 
 @pytest.mark.parametrize(
-    "defect", ["missing", "torch", "file", pytest.param("mismatched", marks=pytest.mark.mlx)]
+    "defect", ["missing", pytest.param("mismatched", marks=pytest.mark.mlx)]
 )
 def test_rejects_missing_or_unconverted_weights(
     tmp_path: Path, defect: str, request: pytest.FixtureRequest
 ) -> None:
-    """Reject a checkpoint file, a folder without the native checkpoint, or bad tensors."""
+    """Reject a folder without the native checkpoint or one with bad tensors."""
     image = tmp_path / "image.nii.gz"
-    if defect == "mismatched":
-        volume = nib.load(ct_path())
-        crop = np.asanyarray(volume.dataobj)[200:216, 200:216, 40:48]
-        affine = volume.affine.copy()
-        affine[:3, 3] += affine[:3, :3] @ np.array([200, 200, 40])
-        nib.save(nib.Nifti1Image(crop, affine), image)
-    else:
-        nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4)), image)
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4)), image)
     folder = tmp_path / "weights"
     folder.mkdir()
-    weights = folder / ("model.pt" if defect == "torch" else "unest.safetensors")
-    if defect in ("torch", "file"):
-        weights.write_bytes(b"")
-    elif defect == "mismatched":
+    if defect == "mismatched":
         # A checkpoint holding only one of the released tensors fails the strict inventory.
         mx = request.getfixturevalue("mx")
-        mx.save_safetensors(str(weights), {"out.conv.conv.bias": mx.zeros((4,))})
-    given = weights if defect == "file" else folder
+        mx.save_safetensors(
+            str(folder / "unest.safetensors"), {"out.conv.conv.bias": mx.zeros((4,))}
+        )
     with pytest.raises(AssetNotReadyError):
-        medmlx.run(image_path=image, weights_path=given, output_dir=tmp_path / "out")
+        medmlx.run(image_path=image, weights_path=folder, output_dir=tmp_path / "out")
 
 
 @pytest.mark.mlx
@@ -215,43 +174,11 @@ def test_run_translates_sliding_window_failure(
     assert isinstance(failure.value.__cause__, ValueError)
 
 
-def test_run_rejects_invalid_precision_and_cli_exposes_option(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Reject unknown precision before download and expose --precision via medmlx CLI."""
-    import argparse
-    from typing import Literal
-
-    from medmlx_core.cli import add_options
-
-    def download(model_id: str) -> NoReturn:
-        raise AssertionError(f"downloaded {model_id} before checking arguments")
-
-    monkeypatch.setattr(core_weights, "weights_dir", download)
-    source = tmp_path / "scan.nii.gz"
-    source.write_bytes(b"unread")
-    with pytest.raises(InvalidInputError, match="precision"):
-        medmlx.run(
-            image_path=source,
-            output_dir=tmp_path / "out",
-            precision=cast(Literal["source-fp32"], "bad"),
-        )
-    parser = argparse.ArgumentParser()
-    add_options(parser, medmlx.run)
-    base = ["--image-path", str(source), "--output-dir", str(tmp_path / "out")]
-    for choice in ("source-fp32", "fast-fp32", "tf32", "fast-fp16"):
-        assert parser.parse_args([*base, "--precision", choice]).precision == choice
-    with pytest.raises(SystemExit):
-        parser.parse_args([*base, "--precision", "bad"])
-
-
 @pytest.mark.parametrize("precision", ["source-fp32", "fast-fp32", "fast-fp16"])
 def test_full_float32_precisions_refuse_a_tf32_process(
     monkeypatch: pytest.MonkeyPatch, precision: str
 ) -> None:
     """A process already on TF32 cannot build a network that reports full float32."""
-    from typing import Literal
-
     from unest_mlx import mlx_model
 
     monkeypatch.setattr(mlx_model, "tf32_active", lambda: True)

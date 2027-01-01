@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 
 type FloatArray = NDArray[np.float32]
 type DoubleArray = NDArray[np.float64]
-type IntArray = NDArray[np.int_]
 type NativeNetwork = Callable[[array], array]
 
 
