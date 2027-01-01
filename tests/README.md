@@ -1,6 +1,6 @@
 # Test input
 
-The checkpoint-rejection and transform tests use the converted HCC-TACE-Seg
+The transform tests use the converted HCC-TACE-Seg
 HCC_063 contrast CT at `~/.cache/medmlx/test-data/hcc_063_ct.nii.gz` by
 default. `MEDMLX_TEST_CT` overrides the path; the image remains outside Git.
 

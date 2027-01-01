@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from mlx.core import Dtype, array
 
 
+@pytest.mark.mlx
 def test_nonfinite_logits_in_padded_window_fail(mx: MlxRuntime) -> None:
     """A bad logit outside the output crop must also fail the final batch."""
     def predict(values: array) -> array:

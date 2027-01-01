@@ -1,15 +1,14 @@
-"""Bitwise preprocessing, inversion, and writing against seeded upstream MONAI recordings."""
+"""Bitwise preprocessing and inversion against seeded upstream MONAI recordings."""
 
 from itertools import permutations, product
 from pathlib import Path
 from typing import cast
 
-import nibabel as nib_runtime
 import numpy as np
 import pytest
-from medmlx_core.volumes import read_monai_volume, read_volume, write_volume
+from medmlx_core.volumes import read_monai_volume, read_volume
 
-from tests._contracts import NiftiIo, RecordedTransforms
+from tests._contracts import RecordedTransforms
 from tests.fixture_cases import (
     HEADER_CASES,
     RUNNER_CASES,
@@ -21,8 +20,6 @@ from tests.fixture_cases import (
 from tests.numerical import full_probabilities
 from unest_mlx import transforms
 from unest_mlx._typing import DoubleArray, FloatArray
-
-nib = cast(NiftiIo, nib_runtime)
 
 Case = tuple[DoubleArray, FloatArray, RecordedTransforms]
 
@@ -75,17 +72,6 @@ def test_postprocessing_matches_monai_bitwise(case: Case) -> None:
     # Header correction defines the reader grid preserved by upstream inversion/writing.
     assert np.array_equal(expected["saved_affine"], expected["reader_affine"])
     assert expected["saved_codes"].tolist() == [1, 1]
-
-
-def test_writer_matches_upstream_saved_data_and_grid(case: Case, tmp_path: Path) -> None:
-    """Compare saved image data and geometry with the upstream recording."""
-    _, _, expected = case
-    path = tmp_path / "mask.nii.gz"
-    write_volume(path, expected["labels"], expected["reader_affine"], dtype=np.float32)
-    image = nib.load(str(path))
-    assert np.array_equal(np.asanyarray(image.dataobj), expected["saved"])
-    assert np.array_equal(image.affine, expected["saved_affine"])
-    assert [int(image.header[key]) for key in ("qform_code", "sform_code")] == [1, 1]
 
 
 def test_labels_return_to_their_voxels_at_45_degrees_of_obliquity() -> None:

@@ -299,12 +299,8 @@ class UNesT:
             and (apple_gpu_generation(mx) or 0) >= 17
         ):
             return None
-        first = decoder_conv(
-            features, skip, self._decoder_weight(spatial_key, spatial), mx, transposed=True
-        )
-        residual = decoder_conv(
-            features, skip, self._decoder_weight(shortcut_key, shortcut), mx, transposed=True
-        )
+        first = decoder_conv(features, skip, self._decoder_weight(spatial_key, spatial), mx)
+        residual = decoder_conv(features, skip, self._decoder_weight(shortcut_key, shortcut), mx)
         return first, residual
 
     def _deconv_ndhwc(self, x: array, prefix: str) -> array:
